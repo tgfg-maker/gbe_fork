@@ -80,16 +80,45 @@ int rumble_setting_int(const char *filename, int fallback, int minimum, int maxi
     }
 }
 
+// Cache settings and refresh at most once per second. TriggerVibration can
+// be called every frame, and opening files that often is wasteful on HDD.
+std::mutex rumble_settings_mutex;
+std::atomic<long long> rumble_settings_last_refresh_ms{0};
+std::atomic<int> cached_haptic_strength{60};
+std::atomic<int> cached_vibration_multiplier{100};
+std::atomic<int> cached_min_duration_ms{250};
+std::atomic<int> cached_rumble_debug{0};
+
+void refresh_rumble_settings_if_needed()
+{
+    long long now = haptic_now_ms();
+    if (now - rumble_settings_last_refresh_ms.load() < 1000) return;
+    std::lock_guard<std::mutex> lock(rumble_settings_mutex);
+    now = haptic_now_ms();
+    if (now - rumble_settings_last_refresh_ms.load() < 1000) return;
+    cached_haptic_strength.store(
+        rumble_setting_int("rumble_haptic_strength.txt", 60, 0, 100));
+    cached_vibration_multiplier.store(
+        rumble_setting_int("rumble_vibration_multiplier.txt", 100, 0, 3200));
+    cached_min_duration_ms.store(
+        rumble_setting_int("rumble_min_duration_ms.txt", 250, 0, 1000));
+    cached_rumble_debug.store(
+        rumble_setting_int("rumble_debug.txt", 0, 0, 1));
+    rumble_settings_last_refresh_ms.store(now);
+}
+
 // Haptic strength in percent (0-100, default 60).
 int haptic_strength_percent()
 {
-    return rumble_setting_int("rumble_haptic_strength.txt", 60, 0, 100);
+    refresh_rumble_settings_if_needed();
+    return cached_haptic_strength.load();
 }
 
-// TriggerVibration amplification in percent (100 = unchanged, default 400).
+// TriggerVibration amplification in percent (100 = unchanged).
 int vibration_multiplier_percent()
 {
-    return rumble_setting_int("rumble_vibration_multiplier.txt", 400, 0, 3200);
+    refresh_rumble_settings_if_needed();
+    return cached_vibration_multiplier.load();
 }
 
 // Minimum time to hold a nonzero vibration before accepting a zero command.
@@ -97,7 +126,8 @@ int vibration_multiplier_percent()
 // XInput/DS4 motor barely has time to spin up for. Default 250 ms.
 int vibration_min_duration_ms()
 {
-    return rumble_setting_int("rumble_min_duration_ms.txt", 250, 0, 1000);
+    refresh_rumble_settings_if_needed();
+    return cached_min_duration_ms.load();
 }
 
 unsigned short amplify_vibration(unsigned short speed, int multiplier_percent)
@@ -120,17 +150,19 @@ std::atomic<bool> vibration_command_nonzero[GAMEPAD_COUNT]{};
 
 void rumble_debug_log(const std::string &message)
 {
-    if (rumble_setting_int("rumble_debug.txt", 0, 0, 1) != 1) return;
+    refresh_rumble_settings_if_needed();
+    if (cached_rumble_debug.load() != 1) return;
     if (rumble_debug_lines.load() >= 2000) return;
 
     std::lock_guard<std::mutex> lock(rumble_debug_mutex);
     if (rumble_debug_lines.load() >= 2000) return;
-    std::ofstream log(
+    static std::ofstream log(
         std::filesystem::u8path(
             Local_Storage::get_game_settings_path() + "rumble_debug.log"),
         std::ios::out | std::ios::app);
     if (!log) return;
     log << haptic_now_ms() << ' ' << message << '\n';
+    log.flush();
     ++rumble_debug_lines;
 }
 
