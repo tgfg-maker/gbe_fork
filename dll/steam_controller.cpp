@@ -16,6 +16,10 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/steam_controller.h"
+#include "dll/local_storage.h"
+
+#include <atomic>
+#include <cmath>
 
 #define JOY_ID_START 10
 #define STICK_DPAD 3
@@ -39,6 +43,141 @@ inline void GamepadSetRumble(GAMEPAD_DEVICE device, float left, float right,  un
 #endif
 
 
+
+
+// --- Rumble amplification + haptic pulse conversion (added) ---
+// Some games send very small TriggerVibration values through Steam Input,
+// producing barely perceptible rumble on an XInput gamepad. Amplify that
+// path by a configurable percentage. The Steam Input haptic functions were
+// unimplemented stubs, so convert those to plain motor rumble as well.
+namespace {
+
+std::atomic<unsigned long long> haptic_generation[GAMEPAD_COUNT]{};
+std::atomic<long long> last_vibration_ms[GAMEPAD_COUNT]{};
+
+long long haptic_now_ms()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Integer settings are re-read on every rumble command so the user can tune
+// them without rebuilding or restarting the game.
+int rumble_setting_int(const char *filename, int fallback, int minimum, int maximum)
+{
+    char buf[32] = {};
+    int read = Local_Storage::get_file_data(
+        Local_Storage::get_game_settings_path() + filename,
+        buf, sizeof(buf) - 1);
+    if (read <= 0) return fallback;
+    try {
+        int v = std::stoi(buf);
+        if (v < minimum) v = minimum;
+        if (v > maximum) v = maximum;
+        return v;
+    } catch (...) {
+        return fallback;
+    }
+}
+
+// Haptic strength in percent (0-100, default 60).
+int haptic_strength_percent()
+{
+    return rumble_setting_int("rumble_haptic_strength.txt", 60, 0, 100);
+}
+
+// TriggerVibration amplification in percent (100 = unchanged, default 400).
+int vibration_multiplier_percent()
+{
+    return rumble_setting_int("rumble_vibration_multiplier.txt", 400, 0, 3200);
+}
+
+unsigned short amplify_vibration(unsigned short speed, int multiplier_percent)
+{
+    long long amplified = (static_cast<long long>(speed) * multiplier_percent + 50) / 100;
+    if (amplified < 0) amplified = 0;
+    if (amplified > 65535) amplified = 65535;
+    return static_cast<unsigned short>(amplified);
+}
+
+// Optional diagnostics: put 1 in steam_settings/rumble_debug.txt to append
+// incoming rumble commands to steam_settings/rumble_debug.log. Logging is
+// rate-limited and capped so it cannot grow without bound during play.
+std::mutex rumble_debug_mutex;
+std::atomic<int> rumble_debug_lines{0};
+
+void rumble_debug_log(const std::string &message)
+{
+    if (rumble_setting_int("rumble_debug.txt", 0, 0, 1) != 1) return;
+    if (rumble_debug_lines.load() >= 2000) return;
+
+    std::lock_guard<std::mutex> lock(rumble_debug_mutex);
+    if (rumble_debug_lines.load() >= 2000) return;
+    std::ofstream log(
+        std::filesystem::u8path(
+            Local_Storage::get_game_settings_path() + "rumble_debug.log"),
+        std::ios::out | std::ios::app);
+    if (!log) return;
+    log << haptic_now_ms() << ' ' << message << '\n';
+    ++rumble_debug_lines;
+}
+
+unsigned short haptic_speed(int percent)
+{
+    return static_cast<unsigned short>(65535 * percent / 100);
+}
+
+// Returns gamepad index or -1. Also suppresses a pulse that starts right
+// after a real TriggerVibration command, to avoid double rumble when a
+// game calls both families for the same event.
+int haptic_gamepad(ControllerHandle_t handle)
+{
+    unsigned idx = static_cast<unsigned int>(handle - 1);
+    if (idx >= GAMEPAD_COUNT) return -1;
+    if (haptic_now_ms() - last_vibration_ms[idx].load() < 150) return -1;
+    return static_cast<int>(idx);
+}
+
+void haptic_set(int gamepad, unsigned short left, unsigned short right)
+{
+    GamepadSetRumble((GAMEPAD_DEVICE)gamepad,
+        left / 65535.0f, right / 65535.0f, 0);
+}
+
+void haptic_pulse(int gamepad, unsigned short left, unsigned short right,
+                  unsigned int on_ms, unsigned int off_ms, unsigned int repeat)
+{
+    unsigned long long gen = ++haptic_generation[gamepad];
+    std::thread([gamepad, left, right, on_ms, off_ms, repeat, gen]() {
+        for (unsigned int i = 0; i < repeat; ++i) {
+            if (haptic_generation[gamepad].load() != gen) return;
+            haptic_set(gamepad, left, right);
+            std::this_thread::sleep_for(std::chrono::milliseconds(on_ms));
+            if (haptic_generation[gamepad].load() != gen) return;
+            haptic_set(gamepad, 0, 0);
+            if (off_ms && i + 1 < repeat) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(off_ms));
+            }
+        }
+    }).detach();
+}
+
+void haptic_pad_speeds(ESteamControllerPad pad, unsigned short speed,
+                       unsigned short &left, unsigned short &right)
+{
+    left = (pad == k_ESteamControllerPad_Right) ? 0 : speed;
+    right = (pad == k_ESteamControllerPad_Left) ? 0 : speed;
+}
+
+unsigned int haptic_duration_ms(unsigned short duration_us)
+{
+    unsigned int ms = duration_us / 1000;
+    if (ms < 30) ms = 30;
+    if (ms > 2000) ms = 2000;
+    return ms;
+}
+
+} // namespace
 
 Controller_Action::Controller_Action(ControllerHandle_t controller_handle) {
     this->controller_handle = controller_handle;
@@ -830,7 +969,14 @@ void Steam_Controller::StopAnalogActionMomentum( ControllerHandle_t controllerHa
 // Trigger a haptic pulse on a controller
 void Steam_Controller::TriggerHapticPulse( ControllerHandle_t controllerHandle, ESteamControllerPad eTargetPad, unsigned short usDurationMicroSec )
 {
-    PRINT_DEBUG_TODO();
+    int gamepad = haptic_gamepad(controllerHandle);
+    if (gamepad < 0) return;
+    unsigned short left, right;
+    haptic_pad_speeds(eTargetPad, haptic_speed(haptic_strength_percent()), left, right);
+    rumble_debug_log("TriggerHapticPulse pad=" + std::to_string((int)eTargetPad) +
+        " duration_us=" + std::to_string(usDurationMicroSec) +
+        " left=" + std::to_string(left) + " right=" + std::to_string(right));
+    haptic_pulse(gamepad, left, right, haptic_duration_ms(usDurationMicroSec), 0, 1);
 }
 
 // Trigger a haptic pulse on a controller
@@ -850,7 +996,19 @@ void Steam_Controller::TriggerHapticPulse( uint32 unControllerIndex, ESteamContr
 // nFlags is currently unused and reserved for future use.
 void Steam_Controller::TriggerRepeatedHapticPulse( ControllerHandle_t controllerHandle, ESteamControllerPad eTargetPad, unsigned short usDurationMicroSec, unsigned short usOffMicroSec, unsigned short unRepeat, unsigned int nFlags )
 {
-    PRINT_DEBUG_TODO();
+    int gamepad = haptic_gamepad(controllerHandle);
+    if (gamepad < 0) return;
+    unsigned short left, right;
+    haptic_pad_speeds(eTargetPad, haptic_speed(haptic_strength_percent()), left, right);
+    rumble_debug_log("TriggerRepeatedHapticPulse pad=" + std::to_string((int)eTargetPad) +
+        " duration_us=" + std::to_string(usDurationMicroSec) +
+        " off_us=" + std::to_string(usOffMicroSec) +
+        " repeat=" + std::to_string(unRepeat) +
+        " left=" + std::to_string(left) + " right=" + std::to_string(right));
+    unsigned int repeat = unRepeat ? unRepeat : 1;
+    if (repeat > 100) repeat = 100;
+    haptic_pulse(gamepad, left, right, haptic_duration_ms(usDurationMicroSec),
+                 usOffMicroSec / 1000, repeat);
 }
 
 void Steam_Controller::Legacy_TriggerRepeatedHapticPulse( InputHandle_t inputHandle, ESteamControllerPad eTargetPad, unsigned short usDurationMicroSec, unsigned short usOffMicroSec, unsigned short unRepeat, unsigned int nFlags )
@@ -863,7 +1021,27 @@ void Steam_Controller::Legacy_TriggerRepeatedHapticPulse( InputHandle_t inputHan
 // Send a haptic pulse, works on Steam Deck and Steam Controller devices
 void Steam_Controller::TriggerSimpleHapticEvent( InputHandle_t inputHandle, EControllerHapticLocation eHapticLocation, uint8 nIntensity, char nGainDB, uint8 nOtherIntensity, char nOtherGainDB )
 {
-    PRINT_DEBUG_TODO();
+    int gamepad = haptic_gamepad(inputHandle);
+    if (gamepad < 0) return;
+    int percent = haptic_strength_percent();
+    auto scale = [percent](uint8 intensity, char gain_db) {
+        double v = (intensity / 255.0) * (percent / 100.0) * std::pow(10.0, gain_db / 20.0);
+        if (v < 0) v = 0;
+        if (v > 1) v = 1;
+        return static_cast<unsigned short>(v * 65535);
+    };
+    unsigned short main_speed = scale(nIntensity, nGainDB);
+    unsigned short other_speed = scale(nOtherIntensity, nOtherGainDB);
+    unsigned short left = other_speed, right = other_speed;
+    if (eHapticLocation & k_EControllerHapticLocation_Left) left = main_speed;
+    if (eHapticLocation & k_EControllerHapticLocation_Right) right = main_speed;
+    rumble_debug_log("TriggerSimpleHapticEvent location=" + std::to_string((int)eHapticLocation) +
+        " intensity=" + std::to_string(nIntensity) +
+        " gain_db=" + std::to_string((int)nGainDB) +
+        " other_intensity=" + std::to_string(nOtherIntensity) +
+        " other_gain_db=" + std::to_string((int)nOtherGainDB) +
+        " left=" + std::to_string(left) + " right=" + std::to_string(right));
+    haptic_pulse(gamepad, left, right, 150, 0, 1);
 }
 
 // Tigger a vibration event on supported controllers.  
@@ -881,11 +1059,23 @@ void Steam_Controller::TriggerVibration( ControllerHandle_t controllerHandle, un
 #endif
 
     unsigned gamepad_device = static_cast<unsigned int>(controllerHandle - 1);
-    if (gamepad_device > GAMEPAD_COUNT) return;
+    if (gamepad_device >= GAMEPAD_COUNT) return;
+    int multiplier = vibration_multiplier_percent();
+    unsigned short amplified_left = amplify_vibration(usLeftSpeed, multiplier);
+    unsigned short amplified_right = amplify_vibration(usRightSpeed, multiplier);
+    rumble_debug_log("TriggerVibration left=" + std::to_string(usLeftSpeed) +
+        " right=" + std::to_string(usRightSpeed) +
+        " multiplier_percent=" + std::to_string(multiplier) +
+        " amplified_left=" + std::to_string(amplified_left) +
+        " amplified_right=" + std::to_string(amplified_right));
+    if (usLeftSpeed || usRightSpeed) {
+        last_vibration_ms[gamepad_device].store(haptic_now_ms());
+    }
+    ++haptic_generation[gamepad_device];
     rumble_thread_data->rumble_mutex.lock();
     rumble_thread_data->data[gamepad_device].new_data = true;
-    rumble_thread_data->data[gamepad_device].left = usLeftSpeed;
-    rumble_thread_data->data[gamepad_device].right = usRightSpeed;
+    rumble_thread_data->data[gamepad_device].left = amplified_left;
+    rumble_thread_data->data[gamepad_device].right = amplified_right;
     rumble_thread_data->data[gamepad_device].rumble_length_ms = rumble_length_ms;
     rumble_thread_data->rumble_mutex.unlock();
     rumble_thread_data->rumble_thread_cv.notify_one();
