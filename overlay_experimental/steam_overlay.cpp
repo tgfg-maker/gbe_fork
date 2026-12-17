@@ -115,8 +115,11 @@ struct PopupSettings {
     std::string sound; // "" = default (existing sounds/overlay_achievement_notification.wav), "none" = mute, otherwise a file name inside notification_sounds/
     int volume = 100; // percent
     float duration_sec = 7.0f;
-    float opacity = 1.0f;
+    float opacity = 1.0f; // background-only opacity (Phase 2)
     float scale = 1.0f;
+    int design = 0; // 0=hud 1=orbital 2=pop_light 3=pop_dark 4=ps4
+    int animation = 0; // 0=slide 1=fade 2=zoom 3=none
+    float title_offset = 5.0f; // first-line vertical offset in design units
 };
 
 inline PopupSettings& get()
@@ -156,10 +159,14 @@ inline void clamp_all(PopupSettings &s)
     if (s.volume > 100) s.volume = 100;
     if (s.duration_sec < 2.0f) s.duration_sec = 2.0f;
     if (s.duration_sec > 15.0f) s.duration_sec = 15.0f;
-    if (s.opacity < 0.3f) s.opacity = 0.3f;
+    if (s.opacity < 0.0f) s.opacity = 0.0f;
     if (s.opacity > 1.0f) s.opacity = 1.0f;
     if (s.scale < 0.7f) s.scale = 0.7f;
     if (s.scale > 1.5f) s.scale = 1.5f;
+    if (s.design < 0 || s.design > 4) s.design = 0;
+    if (s.animation < 0 || s.animation > 3) s.animation = 0;
+    if (s.title_offset < -10.0f) s.title_offset = -10.0f;
+    if (s.title_offset > 15.0f) s.title_offset = 15.0f;
 }
 
 // Load once. Defaults mirror the current config-driven behavior.
@@ -215,6 +222,22 @@ inline void ensure_loaded(Settings *settings)
             } else if (key == "scale") {
                 s.scale = std::stof(value);
                 from_file = true;
+            } else if (key == "design") {
+                if (value == "hud") s.design = 0;
+                else if (value == "orbital") s.design = 1;
+                else if (value == "pop_light") s.design = 2;
+                else if (value == "pop_dark") s.design = 3;
+                else if (value == "ps4") s.design = 4;
+                from_file = true;
+            } else if (key == "animation") {
+                if (value == "slide") s.animation = 0;
+                else if (value == "fade") s.animation = 1;
+                else if (value == "zoom") s.animation = 2;
+                else if (value == "none") s.animation = 3;
+                from_file = true;
+            } else if (key == "title_offset") {
+                s.title_offset = std::stof(value);
+                from_file = true;
             }
         } catch (...) {
             // ignore malformed values, keep the default for that key
@@ -236,6 +259,11 @@ inline void save()
     out << "duration_sec=" << s.duration_sec << "\n";
     out << "opacity=" << s.opacity << "\n";
     out << "scale=" << s.scale << "\n";
+    static const char *design_names[] = { "hud", "orbital", "pop_light", "pop_dark", "ps4" };
+    out << "design=" << design_names[(s.design >= 0 && s.design <= 4) ? s.design : 0] << "\n";
+    static const char *anim_names[] = { "slide", "fade", "zoom", "none" };
+    out << "animation=" << anim_names[(s.animation >= 0 && s.animation <= 3) ? s.animation : 0] << "\n";
+    out << "title_offset=" << s.title_offset << "\n";
 }
 
 // List .wav file names (not paths) inside steam_settings/notification_sounds/
@@ -788,7 +816,7 @@ void Steam_Overlay::create_fonts()
         font_builder.AddText(translationPlaytimeDisplay[i]);
     }
     // glyphs for the popup settings panel / exit button / preview (Phase 1)
-    font_builder.AddText("ポップアップ設定表示位置左上右左下右通知サウンドデフォルト（今までの音）なし無音試聴一覧を更新音量表示時間秒透明度不透明大きさプレビュー：トロフィー名を獲得しました！は自動で保存されますゲームを終了する");
+    font_builder.AddText("ポップアップ設定表示位置左上右左下右通知サウンドデフォルト（今までの音）なし無音試聴一覧を更新音量表示時間秒透明度不透明大きさプレビュー：トロフィー名を獲得しました！は自動で保存されますゲームを終了するデザインオービタル・リングスマホ通知風ライトダークアニメーションスライドフェード拡大一段目の縦位置背景の透過率");
     for (const auto &sound_name : popup_cfg::scan_sounds()) {
         font_builder.AddText(sound_name.c_str());
     }
@@ -1455,25 +1483,30 @@ void Steam_Overlay::set_next_notification_pos(std::pair<float, float> scrn_size,
     float x = 0.0f;
     float y = 0.0f;
     float animate_size = 0.0f;
+    // Phase 2: fade/zoom/none replace the slide offset for achievement popups
+    const bool ach_custom_anim = is_ach_noti && popup_cfg::get().animation != 0;
+    auto slide_factor = [&]() -> float {
+        return ach_custom_anim ? 0.0f : animate_factor(elapsed, duration);
+    };
     const float margin_y = settings->overlay_appearance.notification_margin_y;
     const float margin_x = settings->overlay_appearance.notification_margin_x;
 
     switch (pos) {
     // top
     case Overlay_Appearance::NotificationPosition::top_left:
-        animate_size = animate_factor(elapsed, duration) * noti_width;
+        animate_size = slide_factor() * noti_width;
         x = margin_x - animate_size;
         y = coords.top_left.second + margin_y;
         coords.top_left.second = y + noti_height;
     break;
     case Overlay_Appearance::NotificationPosition::top_center:
-        animate_size = animate_factor(elapsed, duration) * noti_height;
+        animate_size = slide_factor() * noti_height;
         x = (scrn_width / 2) - (noti_width / 2);
         y = coords.top_center.second + margin_y - animate_size;
         coords.top_center.second = y + noti_height;
     break;
     case Overlay_Appearance::NotificationPosition::top_right:
-        animate_size = animate_factor(elapsed, duration) * noti_width;
+        animate_size = slide_factor() * noti_width;
         x = (scrn_width - noti_width - margin_x) + animate_size;
         y = coords.top_right.second + margin_y;
         coords.top_right.second = y + noti_height;
@@ -1481,19 +1514,19 @@ void Steam_Overlay::set_next_notification_pos(std::pair<float, float> scrn_size,
 
     // bot
     case Overlay_Appearance::NotificationPosition::bot_left:
-        animate_size = animate_factor(elapsed, duration) * noti_width;
+        animate_size = slide_factor() * noti_width;
         x = margin_x - animate_size;
         y = scrn_height - coords.bot_left.second - margin_y - noti_height;
         coords.bot_left.second = scrn_height - y;
     break;
     case Overlay_Appearance::NotificationPosition::bot_center:
-        animate_size = animate_factor(elapsed, duration) * noti_height;
+        animate_size = slide_factor() * noti_height;
         x = (scrn_width / 2) - (noti_width / 2);
         y = scrn_height - coords.bot_center.second - margin_y - noti_height + animate_size;
         coords.bot_center.second = scrn_height - y;
     break;
     case Overlay_Appearance::NotificationPosition::bot_right:
-        animate_size = animate_factor(elapsed, duration) * noti_width;
+        animate_size = slide_factor() * noti_width;
         x = (scrn_width - noti_width - margin_x) + animate_size;
         y = scrn_height - coords.bot_right.second - margin_y - noti_height;
         coords.bot_right.second = scrn_height - y;
@@ -1584,8 +1617,19 @@ void Steam_Overlay::build_notifications(float width, float height)
             continue;
         }
 
-        // *2 for sliding in & out animation
-        auto total_allowed_duration = noti_duration + std::chrono::milliseconds(settings->overlay_appearance.notification_animation * 2);
+        // Phase 2: effective entrance/exit animation length for this notification.
+        // Slide keeps the configured value; fade/zoom get a minimum so they are
+        // visible even if the config animation is 0; none has no extra time.
+        popup_cfg::ensure_loaded(settings);
+        const bool is_ach_type = (notification_type)it->type == notification_type::achievement;
+        long long eff_anim_ms = settings->overlay_appearance.notification_animation;
+        if (is_ach_type && popup_cfg::get().animation == 3) {
+            eff_anim_ms = 0;
+        } else if (is_ach_type && popup_cfg::get().animation != 0 && eff_anim_ms < 300) {
+            eff_anim_ms = 300;
+        }
+        // *2 for entrance & exit animation
+        auto total_allowed_duration = noti_duration + std::chrono::milliseconds(eff_anim_ms * 2);
         auto elapsed_notif = now - it->start_time;
         if (elapsed_notif > total_allowed_duration) {
             it->expired = true;
@@ -1595,10 +1639,8 @@ void Steam_Overlay::build_notifications(float width, float height)
         float settings_noti_alpha = settings->overlay_appearance.notification_a >= 0.0f && settings->overlay_appearance.notification_a <= 1.0f
             ? settings->overlay_appearance.notification_a
             : 1.0f;
-        popup_cfg::ensure_loaded(settings);
-        if ((notification_type)it->type == notification_type::achievement) {
-            settings_noti_alpha *= popup_cfg::get().opacity;
-        }
+        // Phase 2: popup opacity is background-only (applied in the design
+        // drawing), so it no longer fades the whole notification here.
 
         const bool is_rare_achievement =
             (notification_type)it->type == notification_type::achievement &&
@@ -1607,6 +1649,35 @@ void Steam_Overlay::build_notifications(float width, float height)
             it->ach->unlock_percentage <= 10.0f;
         const bool is_achievement =
             (notification_type)it->type == notification_type::achievement;
+
+        // Phase 2: fade / zoom entrance+exit factors (achievement popups only;
+        // progress notifications keep the existing slide behavior).
+        float popup_anim_alpha = 1.0f;
+        float popup_zoom = 1.0f;
+        if (is_achievement && popup_cfg::get().animation != 0 && eff_anim_ms > 0) {
+            const float anim_ms = (float)eff_anim_ms;
+            const float elapsed_ms = (float)elapsed_notif.count();
+            const float steady_end = anim_ms + (float)noti_duration.count();
+            float in_p = elapsed_ms / anim_ms;
+            float out_p = (elapsed_ms - steady_end) / anim_ms;
+            if (in_p > 1.0f) in_p = 1.0f;
+            if (out_p < 0.0f) out_p = 0.0f;
+            if (out_p > 1.0f) out_p = 1.0f;
+            // smoothstep easing
+            auto ease = [](float t) { return t * t * (3.0f - 2.0f * t); };
+            popup_anim_alpha = ease(in_p) * (1.0f - ease(out_p));
+            if (popup_cfg::get().animation == 2) { // zoom with slight overshoot
+                if (in_p < 1.0f) {
+                    float e = ease(in_p);
+                    popup_zoom = (e < 0.7f)
+                        ? 0.92f + 0.10f * (e / 0.7f)
+                        : 1.02f - 0.02f * ((e - 0.7f) / 0.3f);
+                } else {
+                    popup_zoom = 1.0f - 0.04f * ease(out_p);
+                }
+            }
+            settings_noti_alpha *= popup_anim_alpha;
+        }
 
         ImGui::PushStyleColor(ImGuiCol_Border, is_rare_achievement
             ? ImVec4(32.0f / 255.0f, 24.0f / 255.0f, 8.0f / 255.0f, settings_noti_alpha)
@@ -1656,44 +1727,35 @@ void Steam_Overlay::build_notifications(float width, float height)
                 case notification_type::achievement: {
                     const auto &ach = it->ach.value();
                     if (true) {
-                        // HUD circle minimal popup (540x104 design, scaled)
+                        // Achievement popup designs (540x104 design units, scaled).
+                        // Phase 2: HUD circle / orbital ring / smartphone pop
+                        // (light & dark) / PS4 style. Progress notifications keep
+                        // the HUD design and slide animation.
                         const ImVec2 wp = ImGui::GetWindowPos();
                         const ImVec2 ws = ImGui::GetWindowSize();
                         const float sc = ws.x / 540.0f;
-                        auto P = [&](float x, float y){ return ImVec2(wp.x + x*sc, wp.y + y*sc); };
-                        ImDrawList* dl = ImGui::GetWindowDrawList();
-                        const float popup_opacity = popup_cfg::get().opacity;
-                        auto C = [popup_opacity](int r, int g, int b, int a) {
-                            return IM_COL32(r, g, b, (int)(a * popup_opacity));
+                        const float zoom = popup_zoom;
+                        // design coords -> screen, zooming around the popup center
+                        auto P = [&](float x, float y) {
+                            return ImVec2(wp.x + (270.0f + (x - 270.0f) * zoom) * sc,
+                                          wp.y + (52.0f + (y - 52.0f) * zoom) * sc);
                         };
-                        dl->AddRectFilled(P(8,8), P(535,96), C(8,14,26,165));
-                        const ImU32 pale = C(235,242,250,235);
-                        const ImU32 silver = C(190,205,225,220);
-                        const ImU32 dim = C(150,170,195,130);
-                        const ImU32 gold = C(216,180,90,220);
-                        dl->AddLine(P(88,14), P(512,14), pale, 1.0f);
-                        dl->AddLine(P(88,90), P(512,90), pale, 1.0f);
-                        dl->AddLine(P(512,14), P(512,22), pale, 1.0f);
-                        dl->AddLine(P(512,82), P(512,90), pale, 1.0f);
-                        dl->AddRectFilled(P(520,18), P(524,22), C(215,228,242,160));
-                        dl->AddRectFilled(P(530,28), P(533,31), C(215,228,242,110));
-                        dl->AddRectFilled(P(522,80), P(525,83), C(215,228,242,120));
-                        const ImVec2 cc = P(58,52);
-                        dl->PathArcTo(cc, 48*sc, -0.87f, 4.19f, 48); dl->PathStroke(pale, 0, 1.0f);
-                        dl->PathArcTo(cc, 42*sc, 1.92f, 5.93f, 48); dl->PathStroke(silver, 0, 1.0f);
-                        dl->PathArcTo(cc, 36*sc, 0.0f, 6.283f, 48); dl->PathStroke(dim, 0, 1.0f);
-                        dl->PathArcTo(cc, 45*sc, -1.22f, 0.52f, 32); dl->PathStroke(gold, 0, 1.0f);
-                        for (int i=0;i<8;i++){ float a=i*0.785f;
-                            dl->AddLine(ImVec2(cc.x+46*sc*cosf(a), cc.y+46*sc*sinf(a)),
-                                        ImVec2(cc.x+50*sc*cosf(a), cc.y+50*sc*sinf(a)), silver, 1.0f); }
-                        dl->AddLine(P(118,26), P(118,78), C(255,255,255,140), 1.0f);
-                        if (ach.icon && ach.icon->GetResourceId() != 0) {
-                            dl->AddImageRounded(ach.icon->GetResourceId(), P(26,20), P(90,84),
-                                ImVec2(0,0), ImVec2(1,1), C(255,255,255,255), 8*sc);
-                        }
-                        // grade color from trophy_grades.json if present
-                        ImU32 cup = C(205,130,80,255);
-                        ImU32 cup_dark = C(180,110,65,255);
+                        ImDrawList* dl = ImGui::GetWindowDrawList();
+                        const auto &pcfg2 = popup_cfg::get();
+                        const int design = is_achievement ? pcfg2.design : 0;
+                        const float title_off = pcfg2.title_offset;
+                        // COL: always opaque (modulo fade animation).
+                        // BG: background fill only, scaled by the opacity setting.
+                        auto COL = [popup_anim_alpha](int r, int g, int b, int a) {
+                            return IM_COL32(r, g, b, (int)(a * popup_anim_alpha));
+                        };
+                        auto BG = [popup_anim_alpha, &pcfg2](int r, int g, int b, int a) {
+                            return IM_COL32(r, g, b, (int)(a * popup_anim_alpha * pcfg2.opacity));
+                        };
+
+                        // grade colors from trophy_grades.json if present (shared)
+                        ImU32 cup = COL(205,130,80,255);
+                        ImU32 cup_dark = COL(180,110,65,255);
                         {
                             static std::string grades_cache;
                             static bool grades_loaded = false;
@@ -1707,31 +1769,152 @@ void Steam_Overlay::build_notifications(float width, float height)
                                 auto gpos = grades_cache.find("\"grade\"", pos);
                                 if (gpos != std::string::npos) {
                                     auto sub = grades_cache.substr(gpos, 40);
-                                    if (sub.find("silver") != std::string::npos) { cup = C(205,215,228,255); cup_dark = C(160,175,195,255); }
-                                    else if (sub.find("gold") != std::string::npos) { cup = C(232,199,106,255); cup_dark = C(190,150,60,255); }
-                                    else if (sub.find("platinum") != std::string::npos) { cup = C(170,220,255,255); cup_dark = C(120,180,230,255); }
+                                    if (sub.find("silver") != std::string::npos) { cup = COL(205,215,228,255); cup_dark = COL(160,175,195,255); }
+                                    else if (sub.find("gold") != std::string::npos) { cup = COL(232,199,106,255); cup_dark = COL(190,150,60,255); }
+                                    else if (sub.find("platinum") != std::string::npos) { cup = COL(170,220,255,255); cup_dark = COL(120,180,230,255); }
                                 }
                             }
                         }
-                        const float cx = 492, cy = 52;
-                        dl->AddQuadFilled(P(cx-16,cy-24), P(cx+16,cy-24), P(cx+11,cy+2), P(cx-11,cy+2), cup);
-                        dl->PathArcTo(P(cx-17,cy-13), 9*sc, 1.57f, 4.71f, 24); dl->PathStroke(cup, 0, 3.0f*sc);
-                        dl->PathArcTo(P(cx+17,cy-13), 9*sc, -1.57f, 1.57f, 24); dl->PathStroke(cup, 0, 3.0f*sc);
-                        dl->AddRectFilled(P(cx-3,cy+2), P(cx+3,cy+14), cup);
-                        dl->AddRectFilled(P(cx-13,cy+14), P(cx+13,cy+19), cup_dark);
-                        ImGui::PushFont(font_ach_title);
-                        dl->PushClipRect(P(136,8), P(466,52), true);
-                        dl->AddText(font_ach_title, ImGui::GetFontSize() * popup_cfg::get().scale, P(137,15), C(0,0,0,160), ach.title.c_str());
-                        dl->AddText(font_ach_title, ImGui::GetFontSize() * popup_cfg::get().scale, P(136,14), C(255,255,255,255), ach.title.c_str());
-                        dl->PopClipRect();
-                        ImGui::PopFont();
-                        if (ach.description.size()) {
-                            ImGui::PushFont(font_ach_desc);
-                            dl->PushClipRect(P(136,52), P(466,92), true);
-                            dl->AddText(font_ach_desc, ImGui::GetFontSize() * popup_cfg::get().scale, P(137,57), C(0,0,0,140), ach.description.c_str());
-                            dl->AddText(font_ach_desc, ImGui::GetFontSize() * popup_cfg::get().scale, P(136,56), C(230,238,248,255), ach.description.c_str());
+
+                        // provisional trophy cup drawing, centered at (cx, cy)
+                        auto draw_cup = [&](float cx, float cy, float s, ImU32 col, ImU32 col_dark) {
+                            auto Q = [&](float x, float y) { return P(cx + x * s, cy + y * s); };
+                            dl->AddQuadFilled(Q(-16,-24), Q(16,-24), Q(11,2), Q(-11,2), col);
+                            dl->PathArcTo(Q(-17,-13), 9*sc*zoom*s, 1.57f, 4.71f, 24); dl->PathStroke(col, 0, 3.0f*sc*zoom*s);
+                            dl->PathArcTo(Q(17,-13), 9*sc*zoom*s, -1.57f, 1.57f, 24); dl->PathStroke(col, 0, 3.0f*sc*zoom*s);
+                            dl->AddRectFilled(Q(-3,2), Q(3,14), col);
+                            dl->AddRectFilled(Q(-13,14), Q(13,19), col_dark);
+                        };
+                        auto draw_icon = [&](float x0, float y0, float x1, float y1, float rounding) {
+                            if (ach.icon && ach.icon->GetResourceId() != 0) {
+                                dl->AddImageRounded(ach.icon->GetResourceId(), P(x0,y0), P(x1,y1),
+                                    ImVec2(0,0), ImVec2(1,1), COL(255,255,255,255), rounding*sc*zoom);
+                            }
+                        };
+                        // title (first line, with vertical offset) + description
+                        auto draw_texts = [&](float tx, float clip_r, ImU32 title_col, ImU32 desc_col, bool shadow) {
+                            ImGui::PushFont(font_ach_title);
+                            dl->PushClipRect(P(tx, 8 + title_off), P(clip_r, 52 + title_off), true);
+                            if (shadow) dl->AddText(font_ach_title, ImGui::GetFontSize() * pcfg2.scale * zoom, P(tx + 1, 15 + title_off), COL(0,0,0,160), ach.title.c_str());
+                            dl->AddText(font_ach_title, ImGui::GetFontSize() * pcfg2.scale * zoom, P(tx, 14 + title_off), title_col, ach.title.c_str());
                             dl->PopClipRect();
                             ImGui::PopFont();
+                            if (ach.description.size()) {
+                                ImGui::PushFont(font_ach_desc);
+                                dl->PushClipRect(P(tx, 52), P(clip_r, 92), true);
+                                if (shadow) dl->AddText(font_ach_desc, ImGui::GetFontSize() * pcfg2.scale * zoom, P(tx + 1, 57), COL(0,0,0,140), ach.description.c_str());
+                                dl->AddText(font_ach_desc, ImGui::GetFontSize() * pcfg2.scale * zoom, P(tx, 56), desc_col, ach.description.c_str());
+                                dl->PopClipRect();
+                                ImGui::PopFont();
+                            }
+                        };
+                        // rotated ellipse arc as a polyline (orbital rings / trails)
+                        auto ellipse_arc = [&](float cx, float cy, float rx, float ry, float rot_deg,
+                                               float a0_deg, float a1_deg, ImU32 col, float thickness, bool closed) {
+                            const float rot = rot_deg * 3.14159265f / 180.0f;
+                            const int n = 72;
+                            for (int i = 0; i <= n; ++i) {
+                                float a = (a0_deg + (a1_deg - a0_deg) * i / n) * 3.14159265f / 180.0f;
+                                float ex = rx * cosf(a), ey = ry * sinf(a);
+                                dl->PathLineTo(P(cx + ex * cosf(rot) - ey * sinf(rot),
+                                                 cy + ex * sinf(rot) + ey * cosf(rot)));
+                            }
+                            dl->PathStroke(col, closed ? ImDrawFlags_Closed : 0, thickness * sc * zoom);
+                        };
+
+                        if (design == 1) {
+                            // --- Orbital ring ---
+                            dl->AddRectFilled(P(2,2), P(538,102), BG(13,24,58,205), 50*sc*zoom);
+                            dl->AddRect(P(2,2), P(538,102), COL(120,170,255,190), 50*sc*zoom, 0, 1.0f);
+                            // glowing rings around the icon (thick faint + thin bright)
+                            ellipse_arc(60, 52, 54, 32, -24, 0, 360, COL(150,190,255,70), 3.5f, true);
+                            ellipse_arc(60, 52, 54, 32, -24, 0, 360, COL(150,190,255,220), 1.2f, true);
+                            ellipse_arc(60, 52, 52, 44, 18, 20, 330, COL(216,180,90,190), 1.0f, false);
+                            ellipse_arc(60, 52, 50, 50, 0, 40, 320, COL(110,150,255,150), 1.0f, false);
+                            // light trails, lower right
+                            ellipse_arc(470, 150, 150, 80, 0, 200, 258, COL(216,180,90,170), 1.6f, false);
+                            ellipse_arc(480, 160, 160, 85, 0, 202, 255, COL(120,180,255,130), 1.0f, false);
+                            // sparkles
+                            const float sparkles[][2] = {{150,16},{330,12},{505,24},{470,84},{210,90}};
+                            for (auto &sp : sparkles) {
+                                dl->AddCircleFilled(P(sp[0], sp[1]), 2.0f*sc*zoom, COL(255,240,200,230));
+                            }
+                            dl->AddLine(P(118,26), P(118,78), COL(220,232,255,200), 1.0f);
+                            draw_icon(26, 20, 90, 84, 8);
+                            draw_cup(492, 52, 1.0f, cup, cup_dark);
+                            draw_texts(136, 466, COL(255,255,255,255), COL(230,238,248,255), true);
+                        } else if (design == 2 || design == 3) {
+                            // --- Smartphone pop (light / dark) ---
+                            const bool dark = (design == 3);
+                            // soft drop shadow (layered, counts as background)
+                            for (int i = 4; i >= 1; --i) {
+                                dl->AddRectFilled(P(6, 4 + i * 1.5f), P(534, 98 + i * 1.5f),
+                                                  BG(0,0,0,26), 22*sc*zoom);
+                            }
+                            dl->AddRectFilled(P(4,2), P(536,98),
+                                              dark ? BG(32,34,40,255) : BG(248,249,251,255), 22*sc*zoom);
+                            // blue accent pill inside the left edge
+                            dl->AddRectFilled(P(14,18), P(20,86), COL(0,140,255,255), 3*sc*zoom);
+                            draw_icon(26, 20, 90, 84, 16);
+                            dl->AddRect(P(26,20), P(90,84),
+                                        dark ? COL(255,255,255,40) : COL(0,0,0,28), 16*sc*zoom, 0, 1.0f);
+                            draw_cup(492, 52, 1.0f, cup, cup_dark);
+                            draw_texts(108, 466,
+                                       dark ? COL(255,255,255,255) : COL(24,26,32,255),
+                                       dark ? COL(180,186,198,255) : COL(110,116,128,255),
+                                       false);
+                        } else if (design == 4) {
+                            // --- PS4 style: sharp white card, swapped line order ---
+                            dl->AddRectFilled(P(2,2), P(538,102), BG(245,245,245,255));
+                            dl->AddRect(P(2,2), P(538,102), COL(200,200,200,255), 0.0f, 0, 1.0f);
+                            draw_icon(24, 20, 88, 84, 0);
+                            dl->AddRect(P(24,20), P(88,84), COL(180,180,180,255), 0.0f, 0, 1.0f);
+                            // first line: fixed text (larger), with title offset
+                            ImGui::PushFont(font_ach_desc);
+                            dl->PushClipRect(P(108, 10 + title_off), P(450, 52 + title_off), true);
+                            dl->AddText(font_ach_desc, ImGui::GetFontSize() * pcfg2.scale * zoom * 1.15f,
+                                        P(108, 16 + title_off), COL(40,40,40,255),
+                                        "トロフィーを獲得しました！");
+                            dl->PopClipRect();
+                            // second line: small grade cup + trophy name
+                            draw_cup(120, 68, 0.55f, cup, cup_dark);
+                            dl->PushClipRect(P(140, 52), P(450, 92), true);
+                            dl->AddText(font_ach_desc, ImGui::GetFontSize() * pcfg2.scale * zoom,
+                                        P(140, 58), COL(60,60,60,255), ach.title.c_str());
+                            dl->PopClipRect();
+                            ImGui::PopFont();
+                            // right badge: black circle, blue glowing ring, white cup
+                            dl->AddCircleFilled(P(492,52), 40*sc*zoom, COL(80,160,255,55));
+                            dl->AddCircleFilled(P(492,52), 37*sc*zoom, COL(80,160,255,85));
+                            dl->AddCircleFilled(P(492,52), 34*sc*zoom, COL(10,10,12,255));
+                            dl->AddCircle(P(492,52), 34*sc*zoom, COL(110,190,255,255), 0, 2.5f*sc*zoom);
+                            draw_cup(492, 52, 0.8f, COL(245,245,245,255), COL(190,190,195,255));
+                        } else {
+                            // --- HUD circle minimal (existing design) ---
+                            dl->AddRectFilled(P(8,8), P(535,96), BG(8,14,26,165));
+                            const ImU32 pale = COL(235,242,250,235);
+                            const ImU32 silver = COL(190,205,225,220);
+                            const ImU32 dim = COL(150,170,195,130);
+                            const ImU32 gold = COL(216,180,90,220);
+                            dl->AddLine(P(88,14), P(512,14), pale, 1.0f);
+                            dl->AddLine(P(88,90), P(512,90), pale, 1.0f);
+                            dl->AddLine(P(512,14), P(512,22), pale, 1.0f);
+                            dl->AddLine(P(512,82), P(512,90), pale, 1.0f);
+                            dl->AddRectFilled(P(520,18), P(524,22), BG(215,228,242,160));
+                            dl->AddRectFilled(P(530,28), P(533,31), BG(215,228,242,110));
+                            dl->AddRectFilled(P(522,80), P(525,83), BG(215,228,242,120));
+                            const ImVec2 cc = P(58,52);
+                            dl->PathArcTo(cc, 48*sc*zoom, -0.87f, 4.19f, 48); dl->PathStroke(pale, 0, 1.0f);
+                            dl->PathArcTo(cc, 42*sc*zoom, 1.92f, 5.93f, 48); dl->PathStroke(silver, 0, 1.0f);
+                            dl->PathArcTo(cc, 36*sc*zoom, 0.0f, 6.283f, 48); dl->PathStroke(dim, 0, 1.0f);
+                            dl->PathArcTo(cc, 45*sc*zoom, -1.22f, 0.52f, 32); dl->PathStroke(gold, 0, 1.0f);
+                            for (int i=0;i<8;i++){ float a=i*0.785f;
+                                dl->AddLine(ImVec2(cc.x+46*sc*zoom*cosf(a), cc.y+46*sc*zoom*sinf(a)),
+                                            ImVec2(cc.x+50*sc*zoom*cosf(a), cc.y+50*sc*zoom*sinf(a)), silver, 1.0f); }
+                            dl->AddLine(P(118,26), P(118,78), COL(255,255,255,140), 1.0f);
+                            draw_icon(26, 20, 90, 84, 8);
+                            draw_cup(492, 52, 1.0f, cup, cup_dark);
+                            draw_texts(136, 466, COL(255,255,255,255), COL(230,238,248,255), true);
                         }
                         ImGui::Dummy(ImVec2(1.0f, 1.0f));
                         break;
@@ -2868,6 +3051,25 @@ void Steam_Overlay::render_main_window()
                         ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
                     ImGui::PushItemWidth(300.0f);
 
+                    ImGui::Text("デザイン");
+                    static const char *design_labels[] = {
+                        "HUDサークル", "オービタル・リング",
+                        "スマホ通知風・ライト", "スマホ通知風・ダーク", "PS4風"
+                    };
+                    if (ImGui::Combo("##popup_design", &pcfg.design, design_labels, 5)) {
+                        popup_cfg::save();
+                    }
+
+                    ImGui::Text("アニメーション");
+                    static const char *anim_labels[] = {
+                        "スライド", "フェード", "拡大", "なし"
+                    };
+                    if (ImGui::Combo("##popup_animation", &pcfg.animation, anim_labels, 4)) {
+                        popup_cfg::save();
+                    }
+
+                    ImGui::Separator();
+
                     ImGui::Text("表示位置");
                     bool pos_changed = false;
                     pos_changed |= ImGui::RadioButton("左上##pos_tl", &pcfg.position, 0);
@@ -2941,9 +3143,9 @@ void Steam_Overlay::render_main_window()
                     ImGui::SliderFloat("##popup_duration", &pcfg.duration_sec, 2.0f, 15.0f, "%.1f秒");
                     if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
 
-                    ImGui::Text("透明度（不透明度）");
+                    ImGui::Text("背景の透過率");
                     float opacity_pct = pcfg.opacity * 100.0f;
-                    if (ImGui::SliderFloat("##popup_opacity", &opacity_pct, 30.0f, 100.0f, "%.0f%%")) {
+                    if (ImGui::SliderFloat("##popup_opacity", &opacity_pct, 0.0f, 100.0f, "%.0f%%")) {
                         pcfg.opacity = opacity_pct / 100.0f;
                     }
                     if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
@@ -2953,6 +3155,10 @@ void Steam_Overlay::render_main_window()
                     if (ImGui::SliderFloat("##popup_scale", &scale_pct, 70.0f, 150.0f, "%.0f%%")) {
                         pcfg.scale = scale_pct / 100.0f;
                     }
+                    if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
+
+                    ImGui::Text("一段目の縦位置");
+                    ImGui::SliderFloat("##popup_title_offset", &pcfg.title_offset, -10.0f, 15.0f, "%.0f");
                     if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
 
                     ImGui::Separator();
