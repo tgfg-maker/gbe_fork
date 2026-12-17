@@ -92,6 +92,14 @@ int vibration_multiplier_percent()
     return rumble_setting_int("rumble_vibration_multiplier.txt", 400, 0, 3200);
 }
 
+// Minimum time to hold a nonzero vibration before accepting a zero command.
+// Some games send strong but very short pulses (about 60-70 ms), which an
+// XInput/DS4 motor barely has time to spin up for. Default 250 ms.
+int vibration_min_duration_ms()
+{
+    return rumble_setting_int("rumble_min_duration_ms.txt", 250, 0, 1000);
+}
+
 unsigned short amplify_vibration(unsigned short speed, int multiplier_percent)
 {
     long long amplified = (static_cast<long long>(speed) * multiplier_percent + 50) / 100;
@@ -107,6 +115,7 @@ std::mutex rumble_debug_mutex;
 std::atomic<int> rumble_debug_lines{0};
 std::atomic<unsigned int> last_logged_vibration[GAMEPAD_COUNT]{};
 std::atomic<long long> last_logged_vibration_ms[GAMEPAD_COUNT]{};
+std::atomic<long long> last_nonzero_vibration_ms[GAMEPAD_COUNT]{};
 
 void rumble_debug_log(const std::string &message)
 {
@@ -1081,8 +1090,20 @@ void Steam_Controller::TriggerVibration( ControllerHandle_t controllerHandle, un
                 " amplified_right=" + std::to_string(amplified_right));
         }
     }
+    long long now_ms = haptic_now_ms();
     if (usLeftSpeed || usRightSpeed) {
-        last_vibration_ms[gamepad_device].store(haptic_now_ms());
+        last_vibration_ms[gamepad_device].store(now_ms);
+        last_nonzero_vibration_ms[gamepad_device].store(now_ms);
+    } else {
+        int min_duration = vibration_min_duration_ms();
+        long long last_nonzero = last_nonzero_vibration_ms[gamepad_device].load();
+        if (min_duration > 0 && last_nonzero > 0 &&
+            now_ms - last_nonzero < min_duration) {
+            // Hold the current motor speed a little longer. The game keeps
+            // sending zero every frame, so the first zero after the hold
+            // window will turn the motors off normally.
+            return;
+        }
     }
     ++haptic_generation[gamepad_device];
     rumble_thread_data->rumble_mutex.lock();
