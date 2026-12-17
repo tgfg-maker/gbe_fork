@@ -116,6 +116,7 @@ std::atomic<int> rumble_debug_lines{0};
 std::atomic<unsigned int> last_logged_vibration[GAMEPAD_COUNT]{};
 std::atomic<long long> last_logged_vibration_ms[GAMEPAD_COUNT]{};
 std::atomic<long long> last_nonzero_vibration_ms[GAMEPAD_COUNT]{};
+std::atomic<bool> vibration_command_nonzero[GAMEPAD_COUNT]{};
 
 void rumble_debug_log(const std::string &message)
 {
@@ -169,6 +170,28 @@ void haptic_pulse(int gamepad, unsigned short left, unsigned short right,
             if (off_ms && i + 1 < repeat) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(off_ms));
             }
+        }
+    }).detach();
+}
+
+// Re-assert a vibration command repeatedly for the minimum duration.
+// Some games also write XInput vibration directly (often zero every frame),
+// which can overwrite a single GamepadSetRumble call almost immediately.
+void vibration_hold_reassert(int gamepad, unsigned short left, unsigned short right,
+                             int duration_ms, unsigned long long gen)
+{
+    if (duration_ms <= 0) return;
+    std::thread([gamepad, left, right, duration_ms, gen]() {
+        auto end = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(duration_ms);
+        while (std::chrono::steady_clock::now() < end ||
+               vibration_command_nonzero[gamepad].load()) {
+            if (haptic_generation[gamepad].load() != gen) return;
+            haptic_set(gamepad, left, right);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (haptic_generation[gamepad].load() == gen) {
+            haptic_set(gamepad, 0, 0);
         }
     }).detach();
 }
@@ -1083,7 +1106,14 @@ void Steam_Controller::TriggerVibration( ControllerHandle_t controllerHandle, un
         if (should_log) {
             last_logged_vibration[gamepad_device].store(packed);
             last_logged_vibration_ms[gamepad_device].store(now);
-            rumble_debug_log("TriggerVibration left=" + std::to_string(usLeftSpeed) +
+            rumble_debug_log("TriggerVibration handle=" + std::to_string(controllerHandle) +
+                " gamepad=" + std::to_string(gamepad_device) +
+                " connected=" +
+                std::to_string(GamepadIsConnected(GAMEPAD_0) ? 1 : 0) +
+                std::to_string(GamepadIsConnected(GAMEPAD_1) ? 1 : 0) +
+                std::to_string(GamepadIsConnected(GAMEPAD_2) ? 1 : 0) +
+                std::to_string(GamepadIsConnected(GAMEPAD_3) ? 1 : 0) +
+                " left=" + std::to_string(usLeftSpeed) +
                 " right=" + std::to_string(usRightSpeed) +
                 " multiplier_percent=" + std::to_string(multiplier) +
                 " amplified_left=" + std::to_string(amplified_left) +
@@ -1094,6 +1124,7 @@ void Steam_Controller::TriggerVibration( ControllerHandle_t controllerHandle, un
     if (usLeftSpeed || usRightSpeed) {
         last_vibration_ms[gamepad_device].store(now_ms);
         last_nonzero_vibration_ms[gamepad_device].store(now_ms);
+        vibration_command_nonzero[gamepad_device].store(true);
     } else {
         int min_duration = vibration_min_duration_ms();
         long long last_nonzero = last_nonzero_vibration_ms[gamepad_device].load();
@@ -1104,8 +1135,13 @@ void Steam_Controller::TriggerVibration( ControllerHandle_t controllerHandle, un
             // window will turn the motors off normally.
             return;
         }
+        vibration_command_nonzero[gamepad_device].store(false);
     }
-    ++haptic_generation[gamepad_device];
+    unsigned long long gen = ++haptic_generation[gamepad_device];
+    if (usLeftSpeed || usRightSpeed) {
+        vibration_hold_reassert((int)gamepad_device, amplified_left, amplified_right,
+                                vibration_min_duration_ms(), gen);
+    }
     rumble_thread_data->rumble_mutex.lock();
     rumble_thread_data->data[gamepad_device].new_data = true;
     rumble_thread_data->data[gamepad_device].left = amplified_left;
