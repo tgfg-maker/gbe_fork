@@ -1380,14 +1380,16 @@ void Steam_Overlay::build_notifications(float width, float height)
                         dl->AddRectFilled(P(cx-3,cy+2), P(cx+3,cy+14), cup);
                         dl->AddRectFilled(P(cx-13,cy+14), P(cx+13,cy+19), cup_dark);
                         ImGui::PushFont(font_ach_title);
-                        dl->PushClipRect(P(136,10), P(466,50), true);
-                        dl->AddText(font_ach_title, ImGui::GetFontSize(), P(136,18), IM_COL32_WHITE, ach.title.c_str());
+                        dl->PushClipRect(P(136,8), P(466,52), true);
+                        dl->AddText(font_ach_title, ImGui::GetFontSize(), P(137,15), IM_COL32(0,0,0,160), ach.title.c_str());
+                        dl->AddText(font_ach_title, ImGui::GetFontSize(), P(136,14), IM_COL32_WHITE, ach.title.c_str());
                         dl->PopClipRect();
                         ImGui::PopFont();
                         if (ach.description.size()) {
                             ImGui::PushFont(font_ach_desc);
-                            dl->PushClipRect(P(136,50), P(466,90), true);
-                            dl->AddText(font_ach_desc, ImGui::GetFontSize(), P(136,54), IM_COL32(230,238,248,255), ach.description.c_str());
+                            dl->PushClipRect(P(136,52), P(466,92), true);
+                            dl->AddText(font_ach_desc, ImGui::GetFontSize(), P(137,57), IM_COL32(0,0,0,140), ach.description.c_str());
+                            dl->AddText(font_ach_desc, ImGui::GetFontSize(), P(136,56), IM_COL32(230,238,248,255), ach.description.c_str());
                             dl->PopClipRect();
                             ImGui::PopFont();
                         }
