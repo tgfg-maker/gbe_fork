@@ -19,6 +19,8 @@
 #include <cstdlib>  // std::system
 #include <fstream>
 #include <cmath>
+#include <filesystem>
+#include <cstring>
 
 #ifdef __WINDOWS__
 #include <shellapi.h>
@@ -97,6 +99,323 @@ static inline bool ImGuiHelper_BeginListBox(const char* label, int items_count) 
     float height = ImGui::GetTextLineHeightWithSpacing() * (min_items + 0.25f) + ImGui::GetStyle().FramePadding.y * 2.0f;
     return ImGui::BeginListBox(label, ImVec2(0.0f, height));
 }
+
+
+
+// ---- Popup settings framework (Phase 1) ----
+// User-adjustable achievement popup settings, persisted to
+// steam_settings/popup_settings.ini and edited from the Shift+Tab overlay.
+// Defaults are taken from the existing overlay appearance config so that
+// behavior is unchanged until the user adjusts something here.
+namespace popup_cfg {
+
+struct PopupSettings {
+    bool loaded = false;
+    int position = 1; // 0=top_left 1=top_right 2=bot_left 3=bot_right
+    std::string sound; // "" = default (existing sounds/overlay_achievement_notification.wav), "none" = mute, otherwise a file name inside notification_sounds/
+    int volume = 100; // percent
+    float duration_sec = 7.0f;
+    float opacity = 1.0f;
+    float scale = 1.0f;
+};
+
+inline PopupSettings& get()
+{
+    static PopupSettings s;
+    return s;
+}
+
+inline bool& panel_visible()
+{
+    static bool visible = true;
+    return visible;
+}
+
+inline std::string settings_file_path()
+{
+    return Local_Storage::get_game_settings_path() + "popup_settings.ini";
+}
+
+inline std::string sound_dir_path()
+{
+    return Local_Storage::get_game_settings_path() + "notification_sounds" + PATH_SEPARATOR;
+}
+
+inline std::string trim(const std::string &str)
+{
+    size_t begin = str.find_first_not_of(" \t\r\n");
+    if (begin == std::string::npos) return "";
+    size_t end = str.find_last_not_of(" \t\r\n");
+    return str.substr(begin, end - begin + 1);
+}
+
+inline void clamp_all(PopupSettings &s)
+{
+    if (s.position < 0 || s.position > 3) s.position = 1;
+    if (s.volume < 0) s.volume = 0;
+    if (s.volume > 100) s.volume = 100;
+    if (s.duration_sec < 2.0f) s.duration_sec = 2.0f;
+    if (s.duration_sec > 15.0f) s.duration_sec = 15.0f;
+    if (s.opacity < 0.3f) s.opacity = 0.3f;
+    if (s.opacity > 1.0f) s.opacity = 1.0f;
+    if (s.scale < 0.7f) s.scale = 0.7f;
+    if (s.scale > 1.5f) s.scale = 1.5f;
+}
+
+// Load once. Defaults mirror the current config-driven behavior.
+inline void ensure_loaded(Settings *settings)
+{
+    PopupSettings &s = get();
+    if (s.loaded) return;
+    s.loaded = true;
+
+    if (settings) {
+        switch (settings->overlay_appearance.ach_earned_pos) {
+            case Overlay_Appearance::NotificationPosition::top_left:  s.position = 0; break;
+            case Overlay_Appearance::NotificationPosition::top_right:
+            case Overlay_Appearance::NotificationPosition::top_center: s.position = 1; break;
+            case Overlay_Appearance::NotificationPosition::bot_left:
+            case Overlay_Appearance::NotificationPosition::bot_center: s.position = 2; break;
+            case Overlay_Appearance::NotificationPosition::bot_right: s.position = 3; break;
+        }
+        if (settings->overlay_appearance.notification_duration_achievement > 0) {
+            s.duration_sec = settings->overlay_appearance.notification_duration_achievement / 1000.0f;
+        }
+    }
+
+    std::ifstream in(settings_file_path());
+    if (!in) return; // no file yet: keep defaults, file is created on first change
+
+    bool from_file = false;
+    std::string line;
+    while (std::getline(in, line)) {
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = trim(line.substr(0, eq));
+        std::string value = trim(line.substr(eq + 1));
+        try {
+            if (key == "position") {
+                if (value == "top_left") s.position = 0;
+                else if (value == "top_right") s.position = 1;
+                else if (value == "bot_left") s.position = 2;
+                else if (value == "bot_right") s.position = 3;
+                from_file = true;
+            } else if (key == "sound") {
+                s.sound = (value == "default") ? "" : value;
+                from_file = true;
+            } else if (key == "volume") {
+                s.volume = std::stoi(value);
+                from_file = true;
+            } else if (key == "duration_sec") {
+                s.duration_sec = std::stof(value);
+                from_file = true;
+            } else if (key == "opacity") {
+                s.opacity = std::stof(value);
+                from_file = true;
+            } else if (key == "scale") {
+                s.scale = std::stof(value);
+                from_file = true;
+            }
+        } catch (...) {
+            // ignore malformed values, keep the default for that key
+        }
+    }
+    if (from_file) clamp_all(s);
+}
+
+inline void save()
+{
+    const PopupSettings &s = get();
+    std::ofstream out(settings_file_path(), std::ios::trunc);
+    if (!out) return;
+    static const char *pos_names[] = { "top_left", "top_right", "bot_left", "bot_right" };
+    out << "; achievement popup settings (edited from the Shift+Tab overlay)\n";
+    out << "position=" << pos_names[(s.position >= 0 && s.position <= 3) ? s.position : 1] << "\n";
+    out << "sound=" << (s.sound.empty() ? "default" : s.sound) << "\n";
+    out << "volume=" << s.volume << "\n";
+    out << "duration_sec=" << s.duration_sec << "\n";
+    out << "opacity=" << s.opacity << "\n";
+    out << "scale=" << s.scale << "\n";
+}
+
+// List .wav file names (not paths) inside steam_settings/notification_sounds/
+inline std::vector<std::string> scan_sounds()
+{
+    std::vector<std::string> result;
+    std::error_code ec;
+    std::filesystem::directory_iterator it(
+        std::filesystem::u8path(sound_dir_path()),
+        std::filesystem::directory_options::skip_permission_denied, ec);
+    if (ec) return result;
+    for (const auto &entry : it) {
+        std::error_code ec2;
+        if (!entry.is_regular_file(ec2)) continue;
+        std::string name = entry.path().filename().u8string();
+        if (name.size() > 4) {
+            std::string ext = name.substr(name.size() - 4);
+            for (auto &c : ext) c = (char)std::tolower((unsigned char)c);
+            if (ext == ".wav") result.push_back(name);
+        }
+    }
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
+// Load (and cache) a wav file from notification_sounds/ by file name.
+inline const std::vector<char>* load_sound_file(const std::string &name)
+{
+    static std::string cached_name;
+    static std::vector<char> cached_data;
+    if (name == cached_name && !cached_data.empty()) return &cached_data;
+
+    cached_name = name;
+    cached_data.clear();
+    std::ifstream in(std::filesystem::u8path(sound_dir_path() + name), std::ios::binary);
+    if (!in) return nullptr;
+    cached_data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    if (cached_data.empty()) return nullptr;
+    return &cached_data;
+}
+
+inline uint32 read_le32(const char *p)
+{
+    return (uint32)(unsigned char)p[0] | ((uint32)(unsigned char)p[1] << 8) |
+           ((uint32)(unsigned char)p[2] << 16) | ((uint32)(unsigned char)p[3] << 24);
+}
+
+inline uint16 read_le16(const char *p)
+{
+    return (uint16)((unsigned char)p[0] | ((unsigned char)p[1] << 8));
+}
+
+// Scale PCM samples in-place. Returns false for unsupported formats
+// (caller then plays the sound unscaled).
+inline bool scale_wav_volume(std::vector<char> &data, float volume)
+{
+    if (data.size() < 44) return false;
+    if (std::memcmp(&data[0], "RIFF", 4) != 0 || std::memcmp(&data[8], "WAVE", 4) != 0) return false;
+
+    uint16 audio_format = 0;
+    uint16 bits_per_sample = 0;
+    size_t pos = 12;
+    while (pos + 8 <= data.size()) {
+        const char *chunk_id = &data[pos];
+        uint32 chunk_size = read_le32(&data[pos + 4]);
+        size_t chunk_data = pos + 8;
+        if (chunk_data + chunk_size > data.size()) chunk_size = (uint32)(data.size() - chunk_data);
+
+        if (std::memcmp(chunk_id, "fmt ", 4) == 0 && chunk_size >= 16) {
+            audio_format = read_le16(&data[chunk_data]);
+            bits_per_sample = read_le16(&data[chunk_data + 14]);
+            // WAVE_FORMAT_EXTENSIBLE: real format is in the SubFormat GUID
+            if (audio_format == 0xFFFE && chunk_size >= 40) {
+                audio_format = read_le16(&data[chunk_data + 24]);
+            }
+        } else if (std::memcmp(chunk_id, "data", 4) == 0) {
+            if (audio_format != 1 && audio_format != 3) return false; // only PCM / IEEE float
+            char *samples = &data[chunk_data];
+            size_t bytes = chunk_size;
+            if (audio_format == 3 && bits_per_sample == 32) {
+                for (size_t i = 0; i + 4 <= bytes; i += 4) {
+                    float v;
+                    std::memcpy(&v, samples + i, 4);
+                    v *= volume;
+                    if (v > 1.0f) v = 1.0f;
+                    if (v < -1.0f) v = -1.0f;
+                    std::memcpy(samples + i, &v, 4);
+                }
+            } else if (bits_per_sample == 16) {
+                for (size_t i = 0; i + 2 <= bytes; i += 2) {
+                    int32 v = (int16)read_le16(samples + i);
+                    v = (int32)(v * volume);
+                    if (v > 32767) v = 32767;
+                    if (v < -32768) v = -32768;
+                    samples[i] = (char)(v & 0xFF);
+                    samples[i + 1] = (char)((v >> 8) & 0xFF);
+                }
+            } else if (bits_per_sample == 8) {
+                for (size_t i = 0; i < bytes; ++i) {
+                    int32 v = (int32)(unsigned char)samples[i] - 128;
+                    v = (int32)(v * volume) + 128;
+                    if (v > 255) v = 255;
+                    if (v < 0) v = 0;
+                    samples[i] = (char)v;
+                }
+            } else if (bits_per_sample == 24) {
+                for (size_t i = 0; i + 3 <= bytes; i += 3) {
+                    int32 v = (unsigned char)samples[i] | ((unsigned char)samples[i + 1] << 8) | ((unsigned char)samples[i + 2] << 16);
+                    if (v & 0x800000) v |= (int32)0xFF000000;
+                    v = (int32)(v * volume);
+                    if (v > 8388607) v = 8388607;
+                    if (v < -8388608) v = -8388608;
+                    samples[i] = (char)(v & 0xFF);
+                    samples[i + 1] = (char)((v >> 8) & 0xFF);
+                    samples[i + 2] = (char)((v >> 16) & 0xFF);
+                }
+            } else if (bits_per_sample == 32) {
+                for (size_t i = 0; i + 4 <= bytes; i += 4) {
+                    int32 v = (int32)read_le32(samples + i);
+                    double scaled = (double)v * volume;
+                    if (scaled > 2147483647.0) scaled = 2147483647.0;
+                    if (scaled < -2147483648.0) scaled = -2147483648.0;
+                    uint32 out_v = (uint32)(int32)scaled;
+                    samples[i] = (char)(out_v & 0xFF);
+                    samples[i + 1] = (char)((out_v >> 8) & 0xFF);
+                    samples[i + 2] = (char)((out_v >> 16) & 0xFF);
+                    samples[i + 3] = (char)((out_v >> 24) & 0xFF);
+                }
+            } else {
+                return false;
+            }
+            return true;
+        }
+        pos = chunk_data + chunk_size + (chunk_size & 1); // chunks are word-aligned
+    }
+    return false;
+}
+
+// Play wav data from memory at the configured volume (PlaySound has no
+// volume control, so samples are scaled in a persistent copy).
+inline void play_wav(const char *data, size_t size)
+{
+#ifdef __WINDOWS__
+    const PopupSettings &s = get();
+    if (!data || !size || s.volume <= 0) return;
+    if (s.volume >= 100) {
+        PlaySoundA((LPCSTR)data, NULL, SND_ASYNC | SND_MEMORY);
+        return;
+    }
+    // SND_ASYNC|SND_MEMORY requires the buffer to stay valid while playing,
+    // so keep it in a static buffer (a new sound replaces the previous one).
+    static std::vector<char> play_buffer;
+    play_buffer.assign(data, data + size);
+    scale_wav_volume(play_buffer, s.volume / 100.0f); // unsupported formats play unscaled
+    PlaySoundA((LPCSTR)&play_buffer[0], NULL, SND_ASYNC | SND_MEMORY);
+#else
+    (void)data; (void)size;
+#endif
+}
+
+// Play the selected notification sound. default_data is the previously
+// loaded sounds/overlay_achievement_notification.wav content (may be null).
+inline void play_selected(const std::vector<char> *default_data)
+{
+    const PopupSettings &s = get();
+    if (s.sound == "none" || s.volume <= 0) return;
+    if (!s.sound.empty()) {
+        const std::vector<char> *custom = load_sound_file(s.sound);
+        if (custom && !custom->empty()) {
+            play_wav(&(*custom)[0], custom->size());
+            return;
+        }
+        // missing/unreadable custom file: fall back to the default sound
+    }
+    if (default_data && !default_data->empty()) {
+        play_wav(&(*default_data)[0], default_data->size());
+    }
+}
+
+} // namespace popup_cfg
 
 
 void Steam_Overlay::overlay_run_callback(void* object)
@@ -468,6 +787,11 @@ void Steam_Overlay::create_fonts()
         font_builder.AddText(translationPlaytimeCheckbox[i]);
         font_builder.AddText(translationPlaytimeDisplay[i]);
     }
+    // glyphs for the popup settings panel / exit button / preview (Phase 1)
+    font_builder.AddText("ポップアップ設定表示位置左上右左下右通知サウンドデフォルト（今までの音）なし無音試聴一覧を更新音量表示時間秒透明度不透明大きさプレビュー：トロフィー名を獲得しました！は自動で保存されますゲームを終了する");
+    for (const auto &sound_name : popup_cfg::scan_sounds()) {
+        font_builder.AddText(sound_name.c_str());
+    }
     font_builder.AddRanges(fonts_atlas.GetGlyphRangesDefault());
 
     font_builder.BuildRanges(&ranges);
@@ -701,12 +1025,11 @@ void Steam_Overlay::notify_sound_user_achievement()
 {
     if (settings->disable_overlay_achievement_notification) return;
 
-#ifdef __WINDOWS__
+    popup_cfg::ensure_loaded(settings);
     auto wav_data = wav_files.find("overlay_achievement_notification.wav");
-    if (wav_files.end() != wav_data && wav_data->second.size()) {
-        PlaySoundA((LPCSTR)&wav_data->second[0], NULL, SND_ASYNC | SND_MEMORY);
-    }
-#endif
+    const std::vector<char> *default_data =
+        (wav_files.end() != wav_data && wav_data->second.size()) ? &wav_data->second : nullptr;
+    popup_cfg::play_selected(default_data);
 }
 
 void Steam_Overlay::notify_sound_auto_accept_friend_invite()
@@ -1019,7 +1342,8 @@ std::chrono::milliseconds Steam_Overlay::get_notification_duration(notification_
         return std::chrono::milliseconds(settings->overlay_appearance.notification_duration_invitation);
 
     case notification_type::achievement:
-        return std::chrono::milliseconds(settings->overlay_appearance.notification_duration_achievement);
+        popup_cfg::ensure_loaded(settings);
+        return std::chrono::milliseconds((long long)(popup_cfg::get().duration_sec * 1000.0f));
 
     case notification_type::achievement_progress:
         return std::chrono::milliseconds(settings->overlay_appearance.notification_duration_progress);
@@ -1046,7 +1370,8 @@ void Steam_Overlay::set_next_notification_pos(std::pair<float, float> scrn_size,
 
     float noti_width = scrn_width * Notification::width_percent;
     const bool is_ach_noti = (notification_type)noti.type == notification_type::achievement;
-    const float hud_scale = scrn_width / 1768.0f;
+    popup_cfg::ensure_loaded(settings);
+    const float hud_scale = (scrn_width / 1768.0f) * popup_cfg::get().scale;
     if (is_ach_noti) noti_width = 540.0f * hud_scale;
     const float msg_height = ImGui::CalcTextSize(
         noti.message.c_str(),
@@ -1061,7 +1386,13 @@ void Steam_Overlay::set_next_notification_pos(std::pair<float, float> scrn_size,
     switch ((notification_type)noti.type) {
     case notification_type::achievement_progress:
     case notification_type::achievement: {
-        pos = settings->overlay_appearance.ach_earned_pos;
+        // popup position from the Shift+Tab settings panel (defaults to ach_earned_pos)
+        switch (popup_cfg::get().position) {
+            case 0: pos = Overlay_Appearance::NotificationPosition::top_left; break;
+            case 2: pos = Overlay_Appearance::NotificationPosition::bot_left; break;
+            case 3: pos = Overlay_Appearance::NotificationPosition::bot_right; break;
+            default: pos = Overlay_Appearance::NotificationPosition::top_right; break;
+        }
 
         const auto &ach = noti.ach.value();
         const float ach_text_width = noti_width - padding_all_sides - global_style.ItemSpacing.x - settings->overlay_appearance.icon_size;
@@ -1264,6 +1595,10 @@ void Steam_Overlay::build_notifications(float width, float height)
         float settings_noti_alpha = settings->overlay_appearance.notification_a >= 0.0f && settings->overlay_appearance.notification_a <= 1.0f
             ? settings->overlay_appearance.notification_a
             : 1.0f;
+        popup_cfg::ensure_loaded(settings);
+        if ((notification_type)it->type == notification_type::achievement) {
+            settings_noti_alpha *= popup_cfg::get().opacity;
+        }
 
         const bool is_rare_achievement =
             (notification_type)it->type == notification_type::achievement &&
@@ -1310,8 +1645,9 @@ void Steam_Overlay::build_notifications(float width, float height)
         if (is_achievement) {
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
             ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(0.0f, 0.0f));
-            ImGui::SetNextWindowSizeConstraints(ImVec2(540.0f * (width / 1768.0f), 104.0f * (width / 1768.0f)),
-                                                ImVec2(540.0f * (width / 1768.0f), 104.0f * (width / 1768.0f)));
+            const float popup_w = 540.0f * (width / 1768.0f) * popup_cfg::get().scale;
+            const float popup_h = 104.0f * (width / 1768.0f) * popup_cfg::get().scale;
+            ImGui::SetNextWindowSizeConstraints(ImVec2(popup_w, popup_h), ImVec2(popup_w, popup_h));
         }
         if (ImGui::Begin(wnd_name.c_str(), nullptr,
             ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | extra_flags)) {
@@ -1326,18 +1662,22 @@ void Steam_Overlay::build_notifications(float width, float height)
                         const float sc = ws.x / 540.0f;
                         auto P = [&](float x, float y){ return ImVec2(wp.x + x*sc, wp.y + y*sc); };
                         ImDrawList* dl = ImGui::GetWindowDrawList();
-                        dl->AddRectFilled(P(8,8), P(535,96), IM_COL32(8,14,26,165));
-                        const ImU32 pale = IM_COL32(235,242,250,235);
-                        const ImU32 silver = IM_COL32(190,205,225,220);
-                        const ImU32 dim = IM_COL32(150,170,195,130);
-                        const ImU32 gold = IM_COL32(216,180,90,220);
+                        const float popup_opacity = popup_cfg::get().opacity;
+                        auto C = [popup_opacity](int r, int g, int b, int a) {
+                            return IM_COL32(r, g, b, (int)(a * popup_opacity));
+                        };
+                        dl->AddRectFilled(P(8,8), P(535,96), C(8,14,26,165));
+                        const ImU32 pale = C(235,242,250,235);
+                        const ImU32 silver = C(190,205,225,220);
+                        const ImU32 dim = C(150,170,195,130);
+                        const ImU32 gold = C(216,180,90,220);
                         dl->AddLine(P(88,14), P(512,14), pale, 1.0f);
                         dl->AddLine(P(88,90), P(512,90), pale, 1.0f);
                         dl->AddLine(P(512,14), P(512,22), pale, 1.0f);
                         dl->AddLine(P(512,82), P(512,90), pale, 1.0f);
-                        dl->AddRectFilled(P(520,18), P(524,22), IM_COL32(215,228,242,160));
-                        dl->AddRectFilled(P(530,28), P(533,31), IM_COL32(215,228,242,110));
-                        dl->AddRectFilled(P(522,80), P(525,83), IM_COL32(215,228,242,120));
+                        dl->AddRectFilled(P(520,18), P(524,22), C(215,228,242,160));
+                        dl->AddRectFilled(P(530,28), P(533,31), C(215,228,242,110));
+                        dl->AddRectFilled(P(522,80), P(525,83), C(215,228,242,120));
                         const ImVec2 cc = P(58,52);
                         dl->PathArcTo(cc, 48*sc, -0.87f, 4.19f, 48); dl->PathStroke(pale, 0, 1.0f);
                         dl->PathArcTo(cc, 42*sc, 1.92f, 5.93f, 48); dl->PathStroke(silver, 0, 1.0f);
@@ -1346,14 +1686,14 @@ void Steam_Overlay::build_notifications(float width, float height)
                         for (int i=0;i<8;i++){ float a=i*0.785f;
                             dl->AddLine(ImVec2(cc.x+46*sc*cosf(a), cc.y+46*sc*sinf(a)),
                                         ImVec2(cc.x+50*sc*cosf(a), cc.y+50*sc*sinf(a)), silver, 1.0f); }
-                        dl->AddLine(P(118,26), P(118,78), IM_COL32(255,255,255,140), 1.0f);
+                        dl->AddLine(P(118,26), P(118,78), C(255,255,255,140), 1.0f);
                         if (ach.icon && ach.icon->GetResourceId() != 0) {
                             dl->AddImageRounded(ach.icon->GetResourceId(), P(26,20), P(90,84),
-                                ImVec2(0,0), ImVec2(1,1), IM_COL32_WHITE, 8*sc);
+                                ImVec2(0,0), ImVec2(1,1), C(255,255,255,255), 8*sc);
                         }
                         // grade color from trophy_grades.json if present
-                        ImU32 cup = IM_COL32(205,130,80,255);
-                        ImU32 cup_dark = IM_COL32(180,110,65,255);
+                        ImU32 cup = C(205,130,80,255);
+                        ImU32 cup_dark = C(180,110,65,255);
                         {
                             static std::string grades_cache;
                             static bool grades_loaded = false;
@@ -1367,9 +1707,9 @@ void Steam_Overlay::build_notifications(float width, float height)
                                 auto gpos = grades_cache.find("\"grade\"", pos);
                                 if (gpos != std::string::npos) {
                                     auto sub = grades_cache.substr(gpos, 40);
-                                    if (sub.find("silver") != std::string::npos) { cup = IM_COL32(205,215,228,255); cup_dark = IM_COL32(160,175,195,255); }
-                                    else if (sub.find("gold") != std::string::npos) { cup = IM_COL32(232,199,106,255); cup_dark = IM_COL32(190,150,60,255); }
-                                    else if (sub.find("platinum") != std::string::npos) { cup = IM_COL32(170,220,255,255); cup_dark = IM_COL32(120,180,230,255); }
+                                    if (sub.find("silver") != std::string::npos) { cup = C(205,215,228,255); cup_dark = C(160,175,195,255); }
+                                    else if (sub.find("gold") != std::string::npos) { cup = C(232,199,106,255); cup_dark = C(190,150,60,255); }
+                                    else if (sub.find("platinum") != std::string::npos) { cup = C(170,220,255,255); cup_dark = C(120,180,230,255); }
                                 }
                             }
                         }
@@ -1381,15 +1721,15 @@ void Steam_Overlay::build_notifications(float width, float height)
                         dl->AddRectFilled(P(cx-13,cy+14), P(cx+13,cy+19), cup_dark);
                         ImGui::PushFont(font_ach_title);
                         dl->PushClipRect(P(136,8), P(466,52), true);
-                        dl->AddText(font_ach_title, ImGui::GetFontSize(), P(137,15), IM_COL32(0,0,0,160), ach.title.c_str());
-                        dl->AddText(font_ach_title, ImGui::GetFontSize(), P(136,14), IM_COL32_WHITE, ach.title.c_str());
+                        dl->AddText(font_ach_title, ImGui::GetFontSize() * popup_cfg::get().scale, P(137,15), C(0,0,0,160), ach.title.c_str());
+                        dl->AddText(font_ach_title, ImGui::GetFontSize() * popup_cfg::get().scale, P(136,14), C(255,255,255,255), ach.title.c_str());
                         dl->PopClipRect();
                         ImGui::PopFont();
                         if (ach.description.size()) {
                             ImGui::PushFont(font_ach_desc);
                             dl->PushClipRect(P(136,52), P(466,92), true);
-                            dl->AddText(font_ach_desc, ImGui::GetFontSize(), P(137,57), IM_COL32(0,0,0,140), ach.description.c_str());
-                            dl->AddText(font_ach_desc, ImGui::GetFontSize(), P(136,56), IM_COL32(230,238,248,255), ach.description.c_str());
+                            dl->AddText(font_ach_desc, ImGui::GetFontSize() * popup_cfg::get().scale, P(137,57), C(0,0,0,140), ach.description.c_str());
+                            dl->AddText(font_ach_desc, ImGui::GetFontSize() * popup_cfg::get().scale, P(136,56), C(230,238,248,255), ach.description.c_str());
                             dl->PopClipRect();
                             ImGui::PopFont();
                         }
@@ -2100,6 +2440,11 @@ void Steam_Overlay::render_main_window()
                 show_settings = !show_settings;
             }
         }
+
+        ImGui::SameLine();
+        if (ImGui::Button("ポップアップ設定##popup_panel_toggle")) {
+            popup_cfg::panel_visible() = !popup_cfg::panel_visible();
+        }
         
         ImGui::Spacing();
         ImGui::Spacing();
@@ -2510,6 +2855,167 @@ void Steam_Overlay::render_main_window()
                 warn_bad_appid = false;
             }
         }
+        // --- Achievement popup settings panel (Phase 1) ---
+        {
+            bool &show_popup_panel = popup_cfg::panel_visible();
+            if (show_popup_panel) {
+                popup_cfg::ensure_loaded(settings);
+                popup_cfg::PopupSettings &pcfg = popup_cfg::get();
+
+                ImGui::SetNextWindowPos(ImVec2(16.0f, 150.0f), ImGuiCond_FirstUseEver);
+                ImGui::SetNextWindowBgAlpha(1.0f);
+                if (ImGui::Begin("ポップアップ設定##popup_panel", &show_popup_panel,
+                        ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
+                    ImGui::PushItemWidth(300.0f);
+
+                    ImGui::Text("表示位置");
+                    bool pos_changed = false;
+                    pos_changed |= ImGui::RadioButton("左上##pos_tl", &pcfg.position, 0);
+                    ImGui::SameLine();
+                    pos_changed |= ImGui::RadioButton("右上##pos_tr", &pcfg.position, 1);
+                    pos_changed |= ImGui::RadioButton("左下##pos_bl", &pcfg.position, 2);
+                    ImGui::SameLine();
+                    pos_changed |= ImGui::RadioButton("右下##pos_br", &pcfg.position, 3);
+                    if (pos_changed) popup_cfg::save();
+
+                    ImGui::Separator();
+
+                    ImGui::Text("通知サウンド");
+                    static std::vector<std::string> sound_files;
+                    static bool sound_files_loaded = false;
+                    if (!sound_files_loaded) {
+                        sound_files = popup_cfg::scan_sounds();
+                        sound_files_loaded = true;
+                    }
+                    std::vector<std::string> sound_labels;
+                    sound_labels.push_back("デフォルト（今までの音）");
+                    sound_labels.push_back("なし（無音）");
+                    for (const auto &name : sound_files) sound_labels.push_back(name);
+                    int sound_idx = 0;
+                    if (pcfg.sound == "none") {
+                        sound_idx = 1;
+                    } else if (!pcfg.sound.empty()) {
+                        sound_idx = -1;
+                        for (size_t i = 0; i < sound_files.size(); ++i) {
+                            if (sound_files[i] == pcfg.sound) sound_idx = (int)i + 2;
+                        }
+                        if (sound_idx < 0) { // selected file no longer exists: keep showing it
+                            sound_labels.push_back(pcfg.sound);
+                            sound_idx = (int)sound_labels.size() - 1;
+                        }
+                    }
+                    std::vector<const char*> sound_label_ptrs;
+                    for (const auto &label : sound_labels) sound_label_ptrs.push_back(label.c_str());
+                    if (ImGui::Combo("##popup_sound", &sound_idx, sound_label_ptrs.data(), (int)sound_label_ptrs.size())) {
+                        if (sound_idx == 0) pcfg.sound = "";
+                        else if (sound_idx == 1) pcfg.sound = "none";
+                        else if (sound_idx - 2 < (int)sound_files.size()) pcfg.sound = sound_files[sound_idx - 2];
+                        popup_cfg::save();
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("試聴##popup_sound_preview")) {
+                        auto wav_data = wav_files.find("overlay_achievement_notification.wav");
+                        const std::vector<char> *default_data =
+                            (wav_files.end() != wav_data && wav_data->second.size()) ? &wav_data->second : nullptr;
+                        popup_cfg::play_selected(default_data);
+                    }
+                    if (ImGui::Button("一覧を更新##popup_sound_refresh")) {
+                        sound_files = popup_cfg::scan_sounds();
+                    }
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("steam_settings/notification_sounds/ のwav");
+
+                    ImGui::Text("音量");
+                    ImGui::SliderInt("##popup_volume", &pcfg.volume, 0, 100, "%d%%");
+                    if (ImGui::IsItemDeactivatedAfterEdit()) {
+                        popup_cfg::save();
+                        auto wav_data = wav_files.find("overlay_achievement_notification.wav");
+                        const std::vector<char> *default_data =
+                            (wav_files.end() != wav_data && wav_data->second.size()) ? &wav_data->second : nullptr;
+                        popup_cfg::play_selected(default_data);
+                    }
+
+                    ImGui::Separator();
+
+                    ImGui::Text("表示時間");
+                    ImGui::SliderFloat("##popup_duration", &pcfg.duration_sec, 2.0f, 15.0f, "%.1f秒");
+                    if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
+
+                    ImGui::Text("透明度（不透明度）");
+                    float opacity_pct = pcfg.opacity * 100.0f;
+                    if (ImGui::SliderFloat("##popup_opacity", &opacity_pct, 30.0f, 100.0f, "%.0f%%")) {
+                        pcfg.opacity = opacity_pct / 100.0f;
+                    }
+                    if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
+
+                    ImGui::Text("大きさ");
+                    float scale_pct = pcfg.scale * 100.0f;
+                    if (ImGui::SliderFloat("##popup_scale", &scale_pct, 70.0f, 150.0f, "%.0f%%")) {
+                        pcfg.scale = scale_pct / 100.0f;
+                    }
+                    if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
+
+                    ImGui::Separator();
+
+                    if (ImGui::Button("プレビュー表示##popup_preview", ImVec2(300.0f, 36.0f))) {
+                        Overlay_Achievement ach{};
+                        ach.title = "プレビュー：トロフィー名";
+                        ach.description = "トロフィーを獲得しました！";
+                        ach.achieved = true;
+                        if (achievements.size()) {
+                            size_t rand_idx = common_helpers::rand_number(achievements.size() - 1);
+                            auto &rand_ach = achievements[rand_idx];
+                            try_load_ach_icon(rand_ach, true, settings->paginated_achievements_icons == 0);
+                            ach.icon = rand_ach.icon;
+                            ach.icon_gray = rand_ach.icon_gray;
+                        }
+                        post_achievement_notification(ach, false);
+                    }
+                    ImGui::TextDisabled("設定は自動で保存されます");
+
+                    ImGui::PopItemWidth();
+                }
+                ImGui::End();
+            }
+
+            // --- Game exit button: bottom-right, deliberately far from the
+            // settings controls, one click with no confirmation (user decision) ---
+            {
+                const ImVec2 btn_size(220.0f, 56.0f);
+                const float margin = 24.0f;
+                ImGui::SetNextWindowPos(
+                    ImVec2(io.DisplaySize.x - btn_size.x - margin, io.DisplaySize.y - btn_size.y - margin),
+                    ImGuiCond_Always);
+                ImGui::SetNextWindowSize(btn_size, ImGuiCond_Always);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+                if (ImGui::Begin("##exit_game_window", nullptr,
+                        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
+                        ImGuiWindowFlags_NoBackground)) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.16f, 0.16f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.96f, 0.27f, 0.27f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.72f, 0.10f, 0.10f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+                    ImGui::SetWindowFontScale(1.2f);
+                    if (ImGui::Button("ゲームを終了する##exit_game", btn_size)) {
+                        PRINT_DEBUG("exit game button clicked");
+#ifdef __WINDOWS__
+                        // ExitProcess avoids atexit/DLL-detach deadlocks in the hooked
+                        // process and terminates reliably with one click.
+                        ExitProcess(0);
+#else
+                        std::_Exit(0);
+#endif
+                    }
+                    ImGui::SetWindowFontScale(1.0f);
+                    ImGui::PopStyleColor(4);
+                }
+                ImGui::End();
+                ImGui::PopStyleVar(2);
+            }
+        }
+
     }
 
     ImGui::End();
