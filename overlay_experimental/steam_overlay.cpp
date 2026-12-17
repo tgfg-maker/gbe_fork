@@ -1307,8 +1307,14 @@ void Steam_Overlay::build_notifications(float width, float height)
         std::string wnd_name = "NotiPopupShow" + std::to_string(it->id);
 
         set_next_notification_pos({width, height}, elapsed_notif, noti_duration, *it, coords);
+        if (is_achievement) {
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(0.0f, 0.0f));
+            ImGui::SetNextWindowSizeConstraints(ImVec2(540.0f * (width / 1768.0f), 104.0f * (width / 1768.0f)),
+                                                ImVec2(540.0f * (width / 1768.0f), 104.0f * (width / 1768.0f)));
+        }
         if (ImGui::Begin(wnd_name.c_str(), nullptr,
-            ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoResize | extra_flags)) {
+            ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | extra_flags)) {
             switch ((notification_type)it->type) {
                 case notification_type::achievement_progress:
                 case notification_type::achievement: {
@@ -1541,6 +1547,9 @@ void Steam_Overlay::build_notifications(float width, float height)
         }
 
         ImGui::End();
+        if (is_achievement) {
+            ImGui::PopStyleVar(2);
+        }
 
         if (is_rare_achievement) {
             ImGui::PopStyleVar();
