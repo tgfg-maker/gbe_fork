@@ -374,8 +374,8 @@ void Steam_Overlay::create_fonts()
 
     font_cfg.FontDataOwnedByAtlas = false; // https://github.com/ocornut/imgui/blob/master/docs/FONTS.md#loading-font-data-from-memory
     font_cfg.PixelSnapH = true;
-    font_cfg.OversampleH = 1;
-    font_cfg.OversampleV = 1;
+    font_cfg.OversampleH = 3;
+    font_cfg.OversampleV = 2;
     font_cfg.SizePixels = font_size;
     // non-latin characters look ugly and squeezed without this horizontal spacing
 
