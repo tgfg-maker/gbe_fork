@@ -105,6 +105,8 @@ unsigned short amplify_vibration(unsigned short speed, int multiplier_percent)
 // rate-limited and capped so it cannot grow without bound during play.
 std::mutex rumble_debug_mutex;
 std::atomic<int> rumble_debug_lines{0};
+std::atomic<unsigned int> last_logged_vibration[GAMEPAD_COUNT]{};
+std::atomic<long long> last_logged_vibration_ms[GAMEPAD_COUNT]{};
 
 void rumble_debug_log(const std::string &message)
 {
@@ -969,13 +971,13 @@ void Steam_Controller::StopAnalogActionMomentum( ControllerHandle_t controllerHa
 // Trigger a haptic pulse on a controller
 void Steam_Controller::TriggerHapticPulse( ControllerHandle_t controllerHandle, ESteamControllerPad eTargetPad, unsigned short usDurationMicroSec )
 {
-    int gamepad = haptic_gamepad(controllerHandle);
-    if (gamepad < 0) return;
     unsigned short left, right;
     haptic_pad_speeds(eTargetPad, haptic_speed(haptic_strength_percent()), left, right);
     rumble_debug_log("TriggerHapticPulse pad=" + std::to_string((int)eTargetPad) +
         " duration_us=" + std::to_string(usDurationMicroSec) +
         " left=" + std::to_string(left) + " right=" + std::to_string(right));
+    int gamepad = haptic_gamepad(controllerHandle);
+    if (gamepad < 0) return;
     haptic_pulse(gamepad, left, right, haptic_duration_ms(usDurationMicroSec), 0, 1);
 }
 
@@ -996,8 +998,6 @@ void Steam_Controller::TriggerHapticPulse( uint32 unControllerIndex, ESteamContr
 // nFlags is currently unused and reserved for future use.
 void Steam_Controller::TriggerRepeatedHapticPulse( ControllerHandle_t controllerHandle, ESteamControllerPad eTargetPad, unsigned short usDurationMicroSec, unsigned short usOffMicroSec, unsigned short unRepeat, unsigned int nFlags )
 {
-    int gamepad = haptic_gamepad(controllerHandle);
-    if (gamepad < 0) return;
     unsigned short left, right;
     haptic_pad_speeds(eTargetPad, haptic_speed(haptic_strength_percent()), left, right);
     rumble_debug_log("TriggerRepeatedHapticPulse pad=" + std::to_string((int)eTargetPad) +
@@ -1005,6 +1005,8 @@ void Steam_Controller::TriggerRepeatedHapticPulse( ControllerHandle_t controller
         " off_us=" + std::to_string(usOffMicroSec) +
         " repeat=" + std::to_string(unRepeat) +
         " left=" + std::to_string(left) + " right=" + std::to_string(right));
+    int gamepad = haptic_gamepad(controllerHandle);
+    if (gamepad < 0) return;
     unsigned int repeat = unRepeat ? unRepeat : 1;
     if (repeat > 100) repeat = 100;
     haptic_pulse(gamepad, left, right, haptic_duration_ms(usDurationMicroSec),
@@ -1021,8 +1023,6 @@ void Steam_Controller::Legacy_TriggerRepeatedHapticPulse( InputHandle_t inputHan
 // Send a haptic pulse, works on Steam Deck and Steam Controller devices
 void Steam_Controller::TriggerSimpleHapticEvent( InputHandle_t inputHandle, EControllerHapticLocation eHapticLocation, uint8 nIntensity, char nGainDB, uint8 nOtherIntensity, char nOtherGainDB )
 {
-    int gamepad = haptic_gamepad(inputHandle);
-    if (gamepad < 0) return;
     int percent = haptic_strength_percent();
     auto scale = [percent](uint8 intensity, char gain_db) {
         double v = (intensity / 255.0) * (percent / 100.0) * std::pow(10.0, gain_db / 20.0);
@@ -1041,6 +1041,8 @@ void Steam_Controller::TriggerSimpleHapticEvent( InputHandle_t inputHandle, ECon
         " other_intensity=" + std::to_string(nOtherIntensity) +
         " other_gain_db=" + std::to_string((int)nOtherGainDB) +
         " left=" + std::to_string(left) + " right=" + std::to_string(right));
+    int gamepad = haptic_gamepad(inputHandle);
+    if (gamepad < 0) return;
     haptic_pulse(gamepad, left, right, 150, 0, 1);
 }
 
@@ -1063,11 +1065,22 @@ void Steam_Controller::TriggerVibration( ControllerHandle_t controllerHandle, un
     int multiplier = vibration_multiplier_percent();
     unsigned short amplified_left = amplify_vibration(usLeftSpeed, multiplier);
     unsigned short amplified_right = amplify_vibration(usRightSpeed, multiplier);
-    rumble_debug_log("TriggerVibration left=" + std::to_string(usLeftSpeed) +
-        " right=" + std::to_string(usRightSpeed) +
-        " multiplier_percent=" + std::to_string(multiplier) +
-        " amplified_left=" + std::to_string(amplified_left) +
-        " amplified_right=" + std::to_string(amplified_right));
+    {
+        unsigned int packed = (static_cast<unsigned int>(usLeftSpeed) << 16) | usRightSpeed;
+        unsigned int previous = last_logged_vibration[gamepad_device].load();
+        long long now = haptic_now_ms();
+        bool should_log = packed != previous ||
+            (packed != 0 && now - last_logged_vibration_ms[gamepad_device].load() >= 500);
+        if (should_log) {
+            last_logged_vibration[gamepad_device].store(packed);
+            last_logged_vibration_ms[gamepad_device].store(now);
+            rumble_debug_log("TriggerVibration left=" + std::to_string(usLeftSpeed) +
+                " right=" + std::to_string(usRightSpeed) +
+                " multiplier_percent=" + std::to_string(multiplier) +
+                " amplified_left=" + std::to_string(amplified_left) +
+                " amplified_right=" + std::to_string(amplified_right));
+        }
+    }
     if (usLeftSpeed || usRightSpeed) {
         last_vibration_ms[gamepad_device].store(haptic_now_ms());
     }
@@ -1084,7 +1097,12 @@ void Steam_Controller::TriggerVibration( ControllerHandle_t controllerHandle, un
 // Trigger a vibration event on supported controllers including Xbox trigger impulse rumble - Steam will translate these commands into haptic pulses for Steam Controllers
 void Steam_Controller::TriggerVibrationExtended( InputHandle_t inputHandle, unsigned short usLeftSpeed, unsigned short usRightSpeed, unsigned short usLeftTriggerSpeed, unsigned short usRightTriggerSpeed )
 {
-    PRINT_DEBUG_TODO();
+    if (usLeftSpeed || usRightSpeed || usLeftTriggerSpeed || usRightTriggerSpeed) {
+        rumble_debug_log("TriggerVibrationExtended left=" + std::to_string(usLeftSpeed) +
+            " right=" + std::to_string(usRightSpeed) +
+            " left_trigger=" + std::to_string(usLeftTriggerSpeed) +
+            " right_trigger=" + std::to_string(usRightTriggerSpeed));
+    }
     TriggerVibration(inputHandle, usLeftSpeed, usRightSpeed);
     //TODO trigger impulse rumbles
 }
