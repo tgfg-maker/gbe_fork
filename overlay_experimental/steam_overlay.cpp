@@ -1374,11 +1374,11 @@ void Steam_Overlay::build_notifications(float width, float height)
                         dl->AddRectFilled(P(cx-3,cy+2), P(cx+3,cy+14), cup);
                         dl->AddRectFilled(P(cx-13,cy+14), P(cx+13,cy+19), cup_dark);
                         ImGui::PushFont(font_ach_title);
-                        dl->AddText(font_ach_title, font_ach_title->FontSize, P(136,18), IM_COL32_WHITE, ach.title.c_str());
+                        dl->AddText(font_ach_title, ImGui::GetFontSize(), P(136,18), IM_COL32_WHITE, ach.title.c_str());
                         ImGui::PopFont();
                         if (ach.description.size()) {
                             ImGui::PushFont(font_ach_desc);
-                            dl->AddText(font_ach_desc, font_ach_desc->FontSize, P(136,54), IM_COL32(230,238,248,255), ach.description.c_str());
+                            dl->AddText(font_ach_desc, ImGui::GetFontSize(), P(136,54), IM_COL32(230,238,248,255), ach.description.c_str());
                             ImGui::PopFont();
                         }
                         ImGui::Dummy(ws);
