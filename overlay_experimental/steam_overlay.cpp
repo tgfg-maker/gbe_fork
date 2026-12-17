@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <sys/stat.h>
 #include <cstdlib>  // std::system
+#include <fstream>
+#include <cmath>
 
 #ifdef __WINDOWS__
 #include <shellapi.h>
@@ -1042,7 +1044,10 @@ void Steam_Overlay::set_next_notification_pos(std::pair<float, float> scrn_size,
     auto &global_style = ImGui::GetStyle();
     const float padding_all_sides = 2 * (global_style.WindowPadding.y + global_style.WindowPadding.x);
 
-    const float noti_width = scrn_width * Notification::width_percent;
+    float noti_width = scrn_width * Notification::width_percent;
+    const bool is_ach_noti = (notification_type)noti.type == notification_type::achievement;
+    const float hud_scale = scrn_width / 1768.0f;
+    if (is_ach_noti) noti_width = 540.0f * hud_scale;
     const float msg_height = ImGui::CalcTextSize(
         noti.message.c_str(),
         noti.message.c_str() + noti.message.size(),
@@ -1113,6 +1118,7 @@ void Steam_Overlay::set_next_notification_pos(std::pair<float, float> scrn_size,
     }
     // add some y padding for niceness
     noti_height += 2 * global_style.WindowPadding.y;
+    if (is_ach_noti) noti_height = 104.0f * hud_scale;
 
     // 0 on the y-axis is top, 0 on the x-axis is left
     float x = 0.0f;
@@ -1270,7 +1276,7 @@ void Steam_Overlay::build_notifications(float width, float height)
         ImGui::PushStyleColor(ImGuiCol_Border, is_rare_achievement
             ? ImVec4(32.0f / 255.0f, 24.0f / 255.0f, 8.0f / 255.0f, settings_noti_alpha)
             : ImVec4(0, 0, 0, settings_noti_alpha));
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, get_notification_bg_rgba_safe());
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, is_achievement ? ImVec4(0,0,0,0) : get_notification_bg_rgba_safe());
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(255, 255, 255, settings_noti_alpha * 2));
         if (is_rare_achievement) {
             ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f);
@@ -1307,6 +1313,77 @@ void Steam_Overlay::build_notifications(float width, float height)
                 case notification_type::achievement_progress:
                 case notification_type::achievement: {
                     const auto &ach = it->ach.value();
+                    if (true) {
+                        // HUD circle minimal popup (540x104 design, scaled)
+                        const ImVec2 wp = ImGui::GetWindowPos();
+                        const ImVec2 ws = ImGui::GetWindowSize();
+                        const float sc = ws.x / 540.0f;
+                        auto P = [&](float x, float y){ return ImVec2(wp.x + x*sc, wp.y + y*sc); };
+                        ImDrawList* dl = ImGui::GetWindowDrawList();
+                        dl->AddRectFilled(P(8,8), P(535,96), IM_COL32(8,14,26,165));
+                        const ImU32 pale = IM_COL32(235,242,250,235);
+                        const ImU32 silver = IM_COL32(190,205,225,220);
+                        const ImU32 dim = IM_COL32(150,170,195,130);
+                        const ImU32 gold = IM_COL32(216,180,90,220);
+                        dl->AddLine(P(88,14), P(512,14), pale, 1.0f);
+                        dl->AddLine(P(88,90), P(512,90), pale, 1.0f);
+                        dl->AddLine(P(512,14), P(512,22), pale, 1.0f);
+                        dl->AddLine(P(512,82), P(512,90), pale, 1.0f);
+                        dl->AddRectFilled(P(520,18), P(524,22), IM_COL32(215,228,242,160));
+                        dl->AddRectFilled(P(530,28), P(533,31), IM_COL32(215,228,242,110));
+                        dl->AddRectFilled(P(522,80), P(525,83), IM_COL32(215,228,242,120));
+                        const ImVec2 cc = P(58,52);
+                        dl->PathArcTo(cc, 48*sc, -0.87f, 4.19f, 48); dl->PathStroke(pale, 0, 1.0f);
+                        dl->PathArcTo(cc, 42*sc, 1.92f, 5.93f, 48); dl->PathStroke(silver, 0, 1.0f);
+                        dl->PathArcTo(cc, 36*sc, 0.0f, 6.283f, 48); dl->PathStroke(dim, 0, 1.0f);
+                        dl->PathArcTo(cc, 45*sc, -1.22f, 0.52f, 32); dl->PathStroke(gold, 0, 1.0f);
+                        for (int i=0;i<8;i++){ float a=i*0.785f;
+                            dl->AddLine(ImVec2(cc.x+46*sc*cosf(a), cc.y+46*sc*sinf(a)),
+                                        ImVec2(cc.x+50*sc*cosf(a), cc.y+50*sc*sinf(a)), silver, 1.0f); }
+                        dl->AddLine(P(118,26), P(118,78), IM_COL32(255,255,255,140), 1.0f);
+                        if (ach.icon && ach.icon->GetResourceId() != 0) {
+                            dl->AddImageRounded(ach.icon->GetResourceId(), P(26,20), P(90,84),
+                                ImVec2(0,0), ImVec2(1,1), IM_COL32_WHITE, 8*sc);
+                        }
+                        // grade color from trophy_grades.json if present
+                        ImU32 cup = IM_COL32(205,130,80,255);
+                        ImU32 cup_dark = IM_COL32(180,110,65,255);
+                        {
+                            static std::string grades_cache;
+                            static bool grades_loaded = false;
+                            if (!grades_loaded) {
+                                grades_loaded = true;
+                                std::ifstream gf(Local_Storage::get_game_settings_path() + "trophy_grades.json");
+                                if (gf) grades_cache.assign(std::istreambuf_iterator<char>(gf), std::istreambuf_iterator<char>());
+                            }
+                            auto pos = grades_cache.find(ach.name);
+                            if (pos != std::string::npos) {
+                                auto gpos = grades_cache.find("\"grade\"", pos);
+                                if (gpos != std::string::npos) {
+                                    auto sub = grades_cache.substr(gpos, 40);
+                                    if (sub.find("silver") != std::string::npos) { cup = IM_COL32(205,215,228,255); cup_dark = IM_COL32(160,175,195,255); }
+                                    else if (sub.find("gold") != std::string::npos) { cup = IM_COL32(232,199,106,255); cup_dark = IM_COL32(190,150,60,255); }
+                                    else if (sub.find("platinum") != std::string::npos) { cup = IM_COL32(170,220,255,255); cup_dark = IM_COL32(120,180,230,255); }
+                                }
+                            }
+                        }
+                        const float cx = 492, cy = 52;
+                        dl->AddQuadFilled(P(cx-16,cy-24), P(cx+16,cy-24), P(cx+11,cy+2), P(cx-11,cy+2), cup);
+                        dl->PathArcTo(P(cx-17,cy-13), 9*sc, 1.57f, 4.71f, 24); dl->PathStroke(cup, 0, 3.0f*sc);
+                        dl->PathArcTo(P(cx+17,cy-13), 9*sc, -1.57f, 1.57f, 24); dl->PathStroke(cup, 0, 3.0f*sc);
+                        dl->AddRectFilled(P(cx-3,cy+2), P(cx+3,cy+14), cup);
+                        dl->AddRectFilled(P(cx-13,cy+14), P(cx+13,cy+19), cup_dark);
+                        ImGui::PushFont(font_ach_title);
+                        dl->AddText(font_ach_title, font_ach_title->FontSize, P(136,18), IM_COL32_WHITE, ach.title.c_str());
+                        ImGui::PopFont();
+                        if (ach.description.size()) {
+                            ImGui::PushFont(font_ach_desc);
+                            dl->AddText(font_ach_desc, font_ach_desc->FontSize, P(136,54), IM_COL32(230,238,248,255), ach.description.c_str());
+                            ImGui::PopFont();
+                        }
+                        ImGui::Dummy(ws);
+                        break;
+                    }
                     auto &icon_rsrc = (notification_type)it->type == notification_type::achievement
                         ? ach.icon
                         : ach.icon_gray;
@@ -1371,7 +1448,7 @@ void Steam_Overlay::build_notifications(float width, float height)
                 break;
             }
 
-            if (is_achievement) {
+            if (false && is_achievement) {
                 const ImVec2 wnd_pos = ImGui::GetWindowPos();
                 const ImVec2 wnd_size = ImGui::GetWindowSize();
                 if (is_rare_achievement) {
