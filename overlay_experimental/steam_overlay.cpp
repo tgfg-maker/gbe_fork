@@ -2997,7 +2997,7 @@ void Steam_Overlay::render_main_window()
                     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.96f, 0.27f, 0.27f, 1.0f));
                     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.72f, 0.10f, 0.10f, 1.0f));
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
-                    ImGui::SetWindowFontScale(1.2f);
+                    ImGui::PushFont(NULL, ImGui::GetStyle().FontSizeBase * 1.2f);
                     if (ImGui::Button("ゲームを終了する##exit_game", btn_size)) {
                         PRINT_DEBUG("exit game button clicked");
 #ifdef __WINDOWS__
@@ -3008,7 +3008,7 @@ void Steam_Overlay::render_main_window()
                         std::_Exit(0);
 #endif
                     }
-                    ImGui::SetWindowFontScale(1.0f);
+                    ImGui::PopFont();
                     ImGui::PopStyleColor(4);
                 }
                 ImGui::End();
