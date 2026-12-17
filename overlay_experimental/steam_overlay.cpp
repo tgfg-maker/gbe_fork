@@ -1172,7 +1172,7 @@ void Steam_Overlay::set_next_notification_pos(std::pair<float, float> scrn_size,
     }
 
     ImGui::SetNextWindowPos(ImVec2( x, y ));
-    ImGui::SetNextWindowSize(ImVec2(noti_width, noti_height));
+    ImGui::SetNextWindowSize(ImVec2(noti_width, noti_height), ImGuiCond_Always);
 }
 
 float Steam_Overlay::animate_factor(std::chrono::milliseconds elapsed, std::chrono::milliseconds duration)
@@ -1374,14 +1374,18 @@ void Steam_Overlay::build_notifications(float width, float height)
                         dl->AddRectFilled(P(cx-3,cy+2), P(cx+3,cy+14), cup);
                         dl->AddRectFilled(P(cx-13,cy+14), P(cx+13,cy+19), cup_dark);
                         ImGui::PushFont(font_ach_title);
+                        dl->PushClipRect(P(136,10), P(466,50), true);
                         dl->AddText(font_ach_title, ImGui::GetFontSize(), P(136,18), IM_COL32_WHITE, ach.title.c_str());
+                        dl->PopClipRect();
                         ImGui::PopFont();
                         if (ach.description.size()) {
                             ImGui::PushFont(font_ach_desc);
+                            dl->PushClipRect(P(136,50), P(466,90), true);
                             dl->AddText(font_ach_desc, ImGui::GetFontSize(), P(136,54), IM_COL32(230,238,248,255), ach.description.c_str());
+                            dl->PopClipRect();
                             ImGui::PopFont();
                         }
-                        ImGui::Dummy(ws);
+                        ImGui::Dummy(ImVec2(1.0f, 1.0f));
                         break;
                     }
                     auto &icon_rsrc = (notification_type)it->type == notification_type::achievement
