@@ -109,6 +109,20 @@ static inline bool ImGuiHelper_BeginListBox(const char* label, int items_count) 
 // behavior is unchanged until the user adjusts something here.
 namespace popup_cfg {
 
+struct FontSettings {
+    float top_size;
+    float bottom_size;
+    float top_offset;    // design units, added to the first line's base Y
+    float bottom_offset; // design units, added to the second line's base Y
+};
+
+inline FontSettings default_font_settings(int design)
+{
+    // PS4 style: size difference only, no bold (user decision, plan B)
+    if (design == 4) return FontSettings{26.0f, 20.0f, 5.0f, 0.0f};
+    return FontSettings{30.0f, 20.0f, 5.0f, 0.0f};
+}
+
 struct PopupSettings {
     bool loaded = false;
     int position = 1; // 0=top_left 1=top_right 2=bot_left 3=bot_right
@@ -119,8 +133,15 @@ struct PopupSettings {
     float scale = 1.0f;
     int design = 0; // 0=hud 1=orbital 2=pop_light 3=pop_dark 4=ps4
     int animation = 0; // 0=slide 1=fade 2=zoom 3=none
-    float title_offset = 5.0f; // first-line vertical offset in design units
+    // per-design font settings (Phase 2.5): hud/orbital/pop_light/pop_dark/ps4
+    FontSettings fonts[5] = {
+        {30.0f, 20.0f, 5.0f, 0.0f}, {30.0f, 20.0f, 5.0f, 0.0f},
+        {30.0f, 20.0f, 5.0f, 0.0f}, {30.0f, 20.0f, 5.0f, 0.0f},
+        {26.0f, 20.0f, 5.0f, 0.0f},
+    };
+    float orbital_hue = 220.0f; // hue of the orbital design's blue elements
 };
+constexpr float orbital_default_hue = 220.0f;
 
 inline PopupSettings& get()
 {
@@ -132,6 +153,47 @@ inline bool& panel_visible()
 {
     static bool visible = true;
     return visible;
+}
+
+inline bool& font_window_visible()
+{
+    static bool visible = false;
+    return visible;
+}
+
+// Rotate the hue of an RGB color by delta_deg degrees (HSV space,
+// saturation/value preserved so shading differences stay intact).
+inline void hue_shift(int r, int g, int b, float delta_deg, int &out_r, int &out_g, int &out_b)
+{
+    if (delta_deg == 0.0f) { out_r = r; out_g = g; out_b = b; return; }
+    float fr = r / 255.0f, fg = g / 255.0f, fb = b / 255.0f;
+    float mx = fr > fg ? (fr > fb ? fr : fb) : (fg > fb ? fg : fb);
+    float mn = fr < fg ? (fr < fb ? fr : fb) : (fg < fb ? fg : fb);
+    float d = mx - mn;
+    float h = 0.0f;
+    if (d > 0.0f) {
+        if (mx == fr) h = 60.0f * fmodf((fg - fb) / d, 6.0f);
+        else if (mx == fg) h = 60.0f * ((fb - fr) / d + 2.0f);
+        else h = 60.0f * ((fr - fg) / d + 4.0f);
+    }
+    if (h < 0.0f) h += 360.0f;
+    float sat = (mx > 0.0f) ? d / mx : 0.0f;
+    float val = mx;
+    h = fmodf(h + delta_deg, 360.0f);
+    if (h < 0.0f) h += 360.0f;
+    float c = val * sat;
+    float x = c * (1.0f - fabsf(fmodf(h / 60.0f, 2.0f) - 1.0f));
+    float m = val - c;
+    float rr = 0, gg = 0, bb = 0;
+    if (h < 60.0f) { rr = c; gg = x; }
+    else if (h < 120.0f) { rr = x; gg = c; }
+    else if (h < 180.0f) { gg = c; bb = x; }
+    else if (h < 240.0f) { gg = x; bb = c; }
+    else if (h < 300.0f) { rr = x; bb = c; }
+    else { rr = c; bb = x; }
+    out_r = (int)((rr + m) * 255.0f + 0.5f);
+    out_g = (int)((gg + m) * 255.0f + 0.5f);
+    out_b = (int)((bb + m) * 255.0f + 0.5f);
 }
 
 inline std::string settings_file_path()
@@ -165,8 +227,18 @@ inline void clamp_all(PopupSettings &s)
     if (s.scale > 1.5f) s.scale = 1.5f;
     if (s.design < 0 || s.design > 4) s.design = 0;
     if (s.animation < 0 || s.animation > 3) s.animation = 0;
-    if (s.title_offset < -10.0f) s.title_offset = -10.0f;
-    if (s.title_offset > 15.0f) s.title_offset = 15.0f;
+    for (auto &f : s.fonts) {
+        if (f.top_size < 18.0f) f.top_size = 18.0f;
+        if (f.top_size > 36.0f) f.top_size = 36.0f;
+        if (f.bottom_size < 14.0f) f.bottom_size = 14.0f;
+        if (f.bottom_size > 28.0f) f.bottom_size = 28.0f;
+        if (f.top_offset < -10.0f) f.top_offset = -10.0f;
+        if (f.top_offset > 15.0f) f.top_offset = 15.0f;
+        if (f.bottom_offset < -10.0f) f.bottom_offset = -10.0f;
+        if (f.bottom_offset > 15.0f) f.bottom_offset = 15.0f;
+    }
+    if (s.orbital_hue < 0.0f) s.orbital_hue = 0.0f;
+    if (s.orbital_hue > 360.0f) s.orbital_hue = 360.0f;
 }
 
 // Load once. Defaults mirror the current config-driven behavior.
@@ -194,6 +266,9 @@ inline void ensure_loaded(Settings *settings)
     if (!in) return; // no file yet: keep defaults, file is created on first change
 
     bool from_file = false;
+    bool has_legacy_title_offset = false;
+    bool has_font_top_offset = false;
+    float legacy_title_offset = 5.0f;
     std::string line;
     while (std::getline(in, line)) {
         size_t eq = line.find('=');
@@ -236,12 +311,35 @@ inline void ensure_loaded(Settings *settings)
                 else if (value == "none") s.animation = 3;
                 from_file = true;
             } else if (key == "title_offset") {
-                s.title_offset = std::stof(value);
+                // legacy (Phase 2): migrated to every design's top offset
+                // unless per-design font keys are present
+                legacy_title_offset = std::stof(value);
+                has_legacy_title_offset = true;
                 from_file = true;
+            } else if (key == "orbital_hue") {
+                s.orbital_hue = std::stof(value);
+                from_file = true;
+            } else if (key.rfind("font_", 0) == 0) {
+                static const char *design_names[] = { "hud", "orbital", "pop_light", "pop_dark", "ps4" };
+                for (int di = 0; di < 5; ++di) {
+                    std::string prefix = std::string("font_") + design_names[di] + "_";
+                    if (key.rfind(prefix, 0) != 0) continue;
+                    std::string field = key.substr(prefix.size());
+                    if (field == "top_size") s.fonts[di].top_size = std::stof(value);
+                    else if (field == "bottom_size") s.fonts[di].bottom_size = std::stof(value);
+                    else if (field == "top_offset") { s.fonts[di].top_offset = std::stof(value); has_font_top_offset = true; }
+                    else if (field == "bottom_offset") s.fonts[di].bottom_offset = std::stof(value);
+                    else continue;
+                    from_file = true;
+                    break;
+                }
             }
         } catch (...) {
             // ignore malformed values, keep the default for that key
         }
+    }
+    if (has_legacy_title_offset && !has_font_top_offset) {
+        for (auto &f : s.fonts) f.top_offset = legacy_title_offset;
     }
     if (from_file) clamp_all(s);
 }
@@ -263,7 +361,14 @@ inline void save()
     out << "design=" << design_names[(s.design >= 0 && s.design <= 4) ? s.design : 0] << "\n";
     static const char *anim_names[] = { "slide", "fade", "zoom", "none" };
     out << "animation=" << anim_names[(s.animation >= 0 && s.animation <= 3) ? s.animation : 0] << "\n";
-    out << "title_offset=" << s.title_offset << "\n";
+    for (int di = 0; di < 5; ++di) {
+        std::string prefix = std::string("font_") + design_names[di] + "_";
+        out << prefix << "top_size=" << s.fonts[di].top_size << "\n";
+        out << prefix << "bottom_size=" << s.fonts[di].bottom_size << "\n";
+        out << prefix << "top_offset=" << s.fonts[di].top_offset << "\n";
+        out << prefix << "bottom_offset=" << s.fonts[di].bottom_offset << "\n";
+    }
+    out << "orbital_hue=" << s.orbital_hue << "\n";
 }
 
 // List .wav file names (not paths) inside steam_settings/notification_sounds/
@@ -817,6 +922,7 @@ void Steam_Overlay::create_fonts()
     }
     // glyphs for the popup settings panel / exit button / preview (Phase 1)
     font_builder.AddText("ポップアップ設定表示位置左上右左下右通知サウンドデフォルト（今までの音）なし無音試聴一覧を更新音量表示時間秒透明度不透明大きさプレビュー：トロフィー名を獲得しました！は自動で保存されますゲームを終了するデザインオービタル・リングスマホ通知風ライトダークアニメーションスライドフェード拡大一段目の縦位置背景の透過率");
+    font_builder.AddText("フォント設定上段下段の文字サイズ上下位置リセットオービタル色相をデザインごとに保存されます現在");
     for (const auto &sound_name : popup_cfg::scan_sounds()) {
         font_builder.AddText(sound_name.c_str());
     }
@@ -1743,7 +1849,7 @@ void Steam_Overlay::build_notifications(float width, float height)
                         ImDrawList* dl = ImGui::GetWindowDrawList();
                         const auto &pcfg2 = popup_cfg::get();
                         const int design = is_achievement ? pcfg2.design : 0;
-                        const float title_off = pcfg2.title_offset;
+                        const auto &fset = pcfg2.fonts[design];
                         // COL: always opaque (modulo fade animation).
                         // BG: background fill only, scaled by the opacity setting.
                         auto COL = [popup_anim_alpha](int r, int g, int b, int a) {
@@ -1751,6 +1857,18 @@ void Steam_Overlay::build_notifications(float width, float height)
                         };
                         auto BG = [popup_anim_alpha, &pcfg2](int r, int g, int b, int a) {
                             return IM_COL32(r, g, b, (int)(a * popup_anim_alpha * pcfg2.opacity));
+                        };
+                        // orbital hue-shifted variants of COL/BG (Phase 2.5)
+                        const float hue_delta = pcfg2.orbital_hue - popup_cfg::orbital_default_hue;
+                        auto HCOL = [popup_anim_alpha, hue_delta](int r, int g, int b, int a) {
+                            int hr, hg, hb;
+                            popup_cfg::hue_shift(r, g, b, hue_delta, hr, hg, hb);
+                            return IM_COL32(hr, hg, hb, (int)(a * popup_anim_alpha));
+                        };
+                        auto HBG = [popup_anim_alpha, &pcfg2, hue_delta](int r, int g, int b, int a) {
+                            int hr, hg, hb;
+                            popup_cfg::hue_shift(r, g, b, hue_delta, hr, hg, hb);
+                            return IM_COL32(hr, hg, hb, (int)(a * popup_anim_alpha * pcfg2.opacity));
                         };
 
                         // grade colors from trophy_grades.json if present (shared)
@@ -1791,19 +1909,23 @@ void Steam_Overlay::build_notifications(float width, float height)
                                     ImVec2(0,0), ImVec2(1,1), COL(255,255,255,255), rounding*sc*zoom);
                             }
                         };
-                        // title (first line, with vertical offset) + description
+                        // title (first line) + description, per-design font
+                        // sizes/offsets (Phase 2.5). Base font sizes are
+                        // title=30 bold / desc=20 regular.
                         auto draw_texts = [&](float tx, float clip_r, ImU32 title_col, ImU32 desc_col, bool shadow) {
                             ImGui::PushFont(font_ach_title);
-                            dl->PushClipRect(P(tx, 8 + title_off), P(clip_r, 52 + title_off), true);
-                            if (shadow) dl->AddText(font_ach_title, ImGui::GetFontSize() * pcfg2.scale * zoom, P(tx + 1, 15 + title_off), COL(0,0,0,160), ach.title.c_str());
-                            dl->AddText(font_ach_title, ImGui::GetFontSize() * pcfg2.scale * zoom, P(tx, 14 + title_off), title_col, ach.title.c_str());
+                            const float top_px = ImGui::GetFontSize() * pcfg2.scale * zoom * (fset.top_size / 30.0f);
+                            dl->PushClipRect(P(tx, 2 + fset.top_offset), P(clip_r, 54 + fset.top_offset), true);
+                            if (shadow) dl->AddText(font_ach_title, top_px, P(tx + 1, 15 + fset.top_offset), COL(0,0,0,160), ach.title.c_str());
+                            dl->AddText(font_ach_title, top_px, P(tx, 14 + fset.top_offset), title_col, ach.title.c_str());
                             dl->PopClipRect();
                             ImGui::PopFont();
                             if (ach.description.size()) {
                                 ImGui::PushFont(font_ach_desc);
-                                dl->PushClipRect(P(tx, 52), P(clip_r, 92), true);
-                                if (shadow) dl->AddText(font_ach_desc, ImGui::GetFontSize() * pcfg2.scale * zoom, P(tx + 1, 57), COL(0,0,0,140), ach.description.c_str());
-                                dl->AddText(font_ach_desc, ImGui::GetFontSize() * pcfg2.scale * zoom, P(tx, 56), desc_col, ach.description.c_str());
+                                const float bot_px = ImGui::GetFontSize() * pcfg2.scale * zoom * (fset.bottom_size / 20.0f);
+                                dl->PushClipRect(P(tx, 50 + fset.bottom_offset), P(clip_r, 96 + fset.bottom_offset), true);
+                                if (shadow) dl->AddText(font_ach_desc, bot_px, P(tx + 1, 57 + fset.bottom_offset), COL(0,0,0,140), ach.description.c_str());
+                                dl->AddText(font_ach_desc, bot_px, P(tx, 56 + fset.bottom_offset), desc_col, ach.description.c_str());
                                 dl->PopClipRect();
                                 ImGui::PopFont();
                             }
@@ -1824,22 +1946,22 @@ void Steam_Overlay::build_notifications(float width, float height)
 
                         if (design == 1) {
                             // --- Orbital ring ---
-                            dl->AddRectFilled(P(2,2), P(538,102), BG(13,24,58,205), 50*sc*zoom);
-                            dl->AddRect(P(2,2), P(538,102), COL(120,170,255,190), 50*sc*zoom, 0, 1.0f);
+                            dl->AddRectFilled(P(2,2), P(538,102), HBG(13,24,58,205), 50*sc*zoom);
+                            dl->AddRect(P(2,2), P(538,102), HCOL(120,170,255,190), 50*sc*zoom, 0, 1.0f);
                             // glowing rings around the icon (thick faint + thin bright)
-                            ellipse_arc(60, 52, 54, 32, -24, 0, 360, COL(150,190,255,70), 3.5f, true);
-                            ellipse_arc(60, 52, 54, 32, -24, 0, 360, COL(150,190,255,220), 1.2f, true);
+                            ellipse_arc(60, 52, 54, 32, -24, 0, 360, HCOL(150,190,255,70), 3.5f, true);
+                            ellipse_arc(60, 52, 54, 32, -24, 0, 360, HCOL(150,190,255,220), 1.2f, true);
                             ellipse_arc(60, 52, 52, 44, 18, 20, 330, COL(216,180,90,190), 1.0f, false);
-                            ellipse_arc(60, 52, 50, 50, 0, 40, 320, COL(110,150,255,150), 1.0f, false);
+                            ellipse_arc(60, 52, 50, 50, 0, 40, 320, HCOL(110,150,255,150), 1.0f, false);
                             // light trails, lower right
                             ellipse_arc(470, 150, 150, 80, 0, 200, 258, COL(216,180,90,170), 1.6f, false);
-                            ellipse_arc(480, 160, 160, 85, 0, 202, 255, COL(120,180,255,130), 1.0f, false);
+                            ellipse_arc(480, 160, 160, 85, 0, 202, 255, HCOL(120,180,255,130), 1.0f, false);
                             // sparkles
                             const float sparkles[][2] = {{150,16},{330,12},{505,24},{470,84},{210,90}};
                             for (auto &sp : sparkles) {
                                 dl->AddCircleFilled(P(sp[0], sp[1]), 2.0f*sc*zoom, COL(255,240,200,230));
                             }
-                            dl->AddLine(P(118,26), P(118,78), COL(220,232,255,200), 1.0f);
+                            dl->AddLine(P(118,26), P(118,78), HCOL(220,232,255,200), 1.0f);
                             draw_icon(26, 20, 90, 84, 8);
                             draw_cup(492, 52, 1.0f, cup, cup_dark);
                             draw_texts(136, 466, COL(255,255,255,255), COL(230,238,248,255), true);
@@ -1864,23 +1986,27 @@ void Steam_Overlay::build_notifications(float width, float height)
                                        dark ? COL(180,186,198,255) : COL(110,116,128,255),
                                        false);
                         } else if (design == 4) {
-                            // --- PS4 style: sharp white card, swapped line order ---
+                            // --- PS4 style (plan B): sharp white card, trophy
+                            // name on top (regular, size difference only),
+                            // fixed text below ---
                             dl->AddRectFilled(P(2,2), P(538,102), BG(245,245,245,255));
                             dl->AddRect(P(2,2), P(538,102), COL(200,200,200,255), 0.0f, 0, 1.0f);
                             draw_icon(24, 20, 88, 84, 0);
                             dl->AddRect(P(24,20), P(88,84), COL(180,180,180,255), 0.0f, 0, 1.0f);
-                            // first line: fixed text (larger), with title offset
                             ImGui::PushFont(font_ach_desc);
-                            dl->PushClipRect(P(108, 10 + title_off), P(450, 52 + title_off), true);
-                            dl->AddText(font_ach_desc, ImGui::GetFontSize() * pcfg2.scale * zoom * 1.15f,
-                                        P(108, 16 + title_off), COL(40,40,40,255),
-                                        "トロフィーを獲得しました！");
+                            // first line: trophy name, regular weight
+                            dl->PushClipRect(P(108, 5 + fset.top_offset), P(450, 52 + fset.top_offset), true);
+                            dl->AddText(font_ach_desc,
+                                        ImGui::GetFontSize() * pcfg2.scale * zoom * (fset.top_size / 20.0f),
+                                        P(108, 11 + fset.top_offset), COL(40,40,40,255),
+                                        ach.title.c_str());
                             dl->PopClipRect();
-                            // second line: small grade cup + trophy name
-                            draw_cup(120, 68, 0.55f, cup, cup_dark);
-                            dl->PushClipRect(P(140, 52), P(450, 92), true);
-                            dl->AddText(font_ach_desc, ImGui::GetFontSize() * pcfg2.scale * zoom,
-                                        P(140, 58), COL(60,60,60,255), ach.title.c_str());
+                            // second line: fixed text
+                            dl->PushClipRect(P(108, 50 + fset.bottom_offset), P(450, 96 + fset.bottom_offset), true);
+                            dl->AddText(font_ach_desc,
+                                        ImGui::GetFontSize() * pcfg2.scale * zoom * (fset.bottom_size / 20.0f),
+                                        P(108, 58 + fset.bottom_offset), COL(60,60,60,255),
+                                        "トロフィーを獲得しました！");
                             dl->PopClipRect();
                             ImGui::PopFont();
                             // right badge: black circle, blue glowing ring, white cup
@@ -3157,9 +3283,20 @@ void Steam_Overlay::render_main_window()
                     }
                     if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
 
-                    ImGui::Text("一段目の縦位置");
-                    ImGui::SliderFloat("##popup_title_offset", &pcfg.title_offset, -10.0f, 15.0f, "%.0f");
+                    if (ImGui::Button("フォント設定##popup_font_toggle", ImVec2(300.0f, 0.0f))) {
+                        popup_cfg::font_window_visible() = !popup_cfg::font_window_visible();
+                    }
+
+                    ImGui::Text("オービタルの色相");
+                    ImGui::PushItemWidth(205.0f);
+                    ImGui::SliderFloat("##popup_orbital_hue", &pcfg.orbital_hue, 0.0f, 360.0f, "%.0f");
                     if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
+                    ImGui::PopItemWidth();
+                    ImGui::SameLine();
+                    if (ImGui::Button("色をリセット##popup_hue_reset")) {
+                        pcfg.orbital_hue = popup_cfg::orbital_default_hue;
+                        popup_cfg::save();
+                    }
 
                     ImGui::Separator();
 
@@ -3182,6 +3319,56 @@ void Steam_Overlay::render_main_window()
                     ImGui::PopItemWidth();
                 }
                 ImGui::End();
+            }
+
+            // --- Font settings window (Phase 2.5): separate non-modal
+            // window, per-design values, placed right of the settings panel
+            // (panel sits at x=16 with ~340px width) so they do not overlap ---
+            {
+                bool &show_font_window = popup_cfg::font_window_visible();
+                if (show_font_window) {
+                    popup_cfg::ensure_loaded(settings);
+                    popup_cfg::PopupSettings &pcfg = popup_cfg::get();
+                    auto &fset = pcfg.fonts[pcfg.design];
+                    static const char *design_labels[] = {
+                        "HUDサークル", "オービタル・リング",
+                        "スマホ通知風・ライト", "スマホ通知風・ダーク", "PS4風"
+                    };
+
+                    ImGui::SetNextWindowPos(ImVec2(372.0f, 150.0f), ImGuiCond_FirstUseEver);
+                    ImGui::SetNextWindowBgAlpha(1.0f);
+                    if (ImGui::Begin("フォント設定##popup_font_window", &show_font_window,
+                            ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
+                        ImGui::PushItemWidth(300.0f);
+                        ImGui::Text("現在のデザイン：%s", design_labels[pcfg.design]);
+                        ImGui::TextDisabled("デザインごとに保存されます");
+                        ImGui::Separator();
+
+                        ImGui::Text("上段の文字サイズ");
+                        ImGui::SliderFloat("##font_top_size", &fset.top_size, 18.0f, 36.0f, "%.0f");
+                        if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
+
+                        ImGui::Text("下段の文字サイズ");
+                        ImGui::SliderFloat("##font_bottom_size", &fset.bottom_size, 14.0f, 28.0f, "%.0f");
+                        if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
+
+                        ImGui::Text("上段の上下位置");
+                        ImGui::SliderFloat("##font_top_offset", &fset.top_offset, -10.0f, 15.0f, "%.0f");
+                        if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
+
+                        ImGui::Text("下段の上下位置");
+                        ImGui::SliderFloat("##font_bottom_offset", &fset.bottom_offset, -10.0f, 15.0f, "%.0f");
+                        if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
+
+                        ImGui::Separator();
+                        if (ImGui::Button("フォント設定をリセット##font_reset", ImVec2(300.0f, 0.0f))) {
+                            fset = popup_cfg::default_font_settings(pcfg.design);
+                            popup_cfg::save();
+                        }
+                        ImGui::PopItemWidth();
+                    }
+                    ImGui::End();
+                }
             }
 
             // --- Game exit button: bottom-right, deliberately far from the
