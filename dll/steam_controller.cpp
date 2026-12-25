@@ -17,9 +17,12 @@
 
 #include "dll/steam_controller.h"
 #include "dll/local_storage.h"
+#include "dll/dll.h"
 
 #include <atomic>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 
 #define JOY_ID_START 10
 #define STICK_DPAD 3
@@ -61,13 +64,59 @@ long long haptic_now_ms()
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// Integer settings are re-read on every rumble command so the user can tune
-// them without rebuilding or restarting the game.
+// Rumble settings live ONLY in the shared (global) settings folder
+// (%APPDATA%\GSE Saves\settings\ on Windows) so they apply to every game
+// and can be edited from the Shift+Tab overlay. Game-side steam_settings/
+// copies are ignored (migrated once below).
+std::string rumble_shared_settings_dir()
+{
+    Steam_Client *client = get_steam_client();
+    if (client && client->local_storage) {
+        std::string dir = client->local_storage->get_global_settings_path();
+        if (!dir.empty()) return dir;
+    }
+    std::string appdata = Local_Storage::get_user_appdata_path();
+    if (!appdata.empty() && appdata != " ") {
+        return appdata + Local_Storage::settings_storage_folder + PATH_SEPARATOR;
+    }
+    return Local_Storage::get_game_settings_path();
+}
+
+void rumble_migrate_once(const std::string &shared_dir)
+{
+    static std::atomic<bool> done{false};
+    if (done.exchange(true)) return;
+    const std::string game_dir = Local_Storage::get_game_settings_path();
+    if (shared_dir == game_dir) return;
+    static const char *files[] = {
+        "rumble_vibration_multiplier.txt",
+        "rumble_min_duration_ms.txt",
+        "rumble_haptic_strength.txt",
+        "rumble_debug.txt",
+    };
+    for (const char *name : files) {
+        std::error_code ec;
+        std::filesystem::path dst = std::filesystem::u8path(shared_dir + name);
+        std::filesystem::path src = std::filesystem::u8path(game_dir + name);
+        if (std::filesystem::is_regular_file(dst, ec)) continue;
+        if (!std::filesystem::is_regular_file(src, ec)) continue;
+        if (dst.has_parent_path()) std::filesystem::create_directories(dst.parent_path(), ec);
+        std::ifstream in(src, std::ios::binary);
+        if (!in) continue;
+        std::ofstream out(dst, std::ios::binary | std::ios::trunc);
+        if (out) out << in.rdbuf();
+    }
+}
+
+// Integer settings are re-read (at most once per second, see cache below)
+// so the user can tune them without rebuilding or restarting the game.
 int rumble_setting_int(const char *filename, int fallback, int minimum, int maximum)
 {
+    const std::string shared_dir = rumble_shared_settings_dir();
+    rumble_migrate_once(shared_dir);
     char buf[32] = {};
     int read = Local_Storage::get_file_data(
-        Local_Storage::get_game_settings_path() + filename,
+        shared_dir + filename,
         buf, sizeof(buf) - 1);
     if (read <= 0) return fallback;
     try {
@@ -138,8 +187,9 @@ unsigned short amplify_vibration(unsigned short speed, int multiplier_percent)
     return static_cast<unsigned short>(amplified);
 }
 
-// Optional diagnostics: put 1 in steam_settings/rumble_debug.txt to append
-// incoming rumble commands to steam_settings/rumble_debug.log. Logging is
+// Optional diagnostics: put 1 in the shared settings folder's
+// rumble_debug.txt to append incoming rumble commands to rumble_debug.log
+// in the same folder. Logging is
 // rate-limited and capped so it cannot grow without bound during play.
 std::mutex rumble_debug_mutex;
 std::atomic<int> rumble_debug_lines{0};
@@ -158,7 +208,7 @@ void rumble_debug_log(const std::string &message)
     if (rumble_debug_lines.load() >= 2000) return;
     static std::ofstream log(
         std::filesystem::u8path(
-            Local_Storage::get_game_settings_path() + "rumble_debug.log"),
+            rumble_shared_settings_dir() + "rumble_debug.log"),
         std::ios::out | std::ios::app);
     if (!log) return;
     log << haptic_now_ms() << ' ' << message << '\n';
