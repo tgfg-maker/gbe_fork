@@ -154,6 +154,7 @@ struct PopupSettings {
     };
     float orbital_hue = 220.0f; // hue of the orbital design's blue elements
     float home_alpha = 0.85f; // Shift+Tab home UI background opacity (master settings)
+    int trophy_icon_set = 0; // 0-7 = icon sets a-h, 8 = drawn cup
 };
 constexpr float orbital_default_hue = 220.0f;
 
@@ -308,6 +309,78 @@ inline const std::unordered_map<std::string, TrophyMeta>& trophy_metadata(uint32
     return cache;
 }
 
+// ---- Trophy rank icon image sets ----
+// PNG files in the shared folder: trophy_icons/<set>_<grade>.png where
+// set is a-h and grade is bronze|silver|gold|platinum (256x256 RGBA).
+// Loaded lazily on first use and cached as GPU textures; no per-frame
+// disk access. Missing/broken files fall back to the drawn cup.
+struct TrophyIconTex {
+    InGameOverlay::RendererResource_t *tex = nullptr;
+    std::vector<unsigned char> pixels; // kept alive for AttachResource
+    bool tried = false;
+};
+
+inline TrophyIconTex& trophy_icon_slot(int set, int grade)
+{
+    static TrophyIconTex slots[8][4];
+    return slots[set][grade];
+}
+
+// Forget failed load attempts for a set so re-selecting it in the
+// master settings retries (e.g. after the user copies the PNGs in).
+inline void trophy_icon_retry(int set)
+{
+    if (set < 0 || set > 7) return;
+    for (int g = 0; g < 4; ++g) {
+        auto &slot = trophy_icon_slot(set, g);
+        if (!slot.tex) slot.tried = false;
+    }
+}
+
+// Returns the texture id for (set, grade), or 0 if unavailable.
+// grade: 0 bronze 1 silver 2 gold 3 platinum. Platinum without its own
+// file reuses the silver icon and sets *platinum_tint so the caller can
+// apply a pale blue-white tint.
+inline unsigned long long trophy_icon_texture(InGameOverlay::RendererHook_t *renderer,
+                                              int set, int grade, bool *platinum_tint)
+{
+    if (platinum_tint) *platinum_tint = false;
+    if (!renderer || set < 0 || set > 7 || grade < 0 || grade > 3) return 0;
+    static const char *grade_names[] = {"bronze", "silver", "gold", "platinum"};
+    auto &slot = trophy_icon_slot(set, grade);
+    if (!slot.tried) {
+        slot.tried = true;
+        const std::string path = shared_dir() + "trophy_icons" + PATH_SEPARATOR +
+                                 std::string(1, (char)('a' + set)) + "_" +
+                                 grade_names[grade] + ".png";
+        std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
+        if (in) {
+            std::vector<char> data((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+            int img_w = 0, img_h = 0;
+            unsigned char *img = data.empty() ? nullptr :
+                stbi_load_from_memory((const unsigned char *)data.data(),
+                                      (int)data.size(), &img_w, &img_h, nullptr, 4);
+            if (img && img_w > 0 && img_h > 0) {
+                slot.pixels.assign(img, img + (size_t)img_w * (size_t)img_h * 4);
+                slot.tex = renderer->CreateResource();
+                if (slot.tex) {
+                    slot.tex->AttachResource(slot.pixels.data(),
+                                             (uint32_t)img_w, (uint32_t)img_h);
+                }
+            }
+            if (img) stbi_image_free(img);
+        }
+    }
+    if (slot.tex && slot.tex->GetResourceId() != 0) return slot.tex->GetResourceId();
+    if (grade == 3) {
+        unsigned long long silver = trophy_icon_texture(renderer, set, 1, nullptr);
+        if (silver && platinum_tint) *platinum_tint = true;
+        return silver;
+    }
+    return 0;
+}
+
 inline std::string settings_file_path()
 {
     return shared_dir() + "popup_settings.ini";
@@ -353,6 +426,7 @@ inline void clamp_all(PopupSettings &s)
     if (s.orbital_hue > 360.0f) s.orbital_hue = 360.0f;
     if (s.home_alpha < 0.3f) s.home_alpha = 0.3f;
     if (s.home_alpha > 1.0f) s.home_alpha = 1.0f;
+    if (s.trophy_icon_set < 0 || s.trophy_icon_set > 8) s.trophy_icon_set = 0;
 }
 
 // Load once. Defaults mirror the current config-driven behavior.
@@ -437,6 +511,13 @@ inline void ensure_loaded(Settings *settings)
             } else if (key == "home_alpha") {
                 s.home_alpha = std::stof(value);
                 from_file = true;
+            } else if (key == "trophy_icon_set") {
+                if (value.size() == 1 && value[0] >= 'a' && value[0] <= 'h') {
+                    s.trophy_icon_set = value[0] - 'a';
+                } else if (value == "drawn") {
+                    s.trophy_icon_set = 8;
+                }
+                from_file = true;
             } else if (key.rfind("font_", 0) == 0) {
                 static const char *design_names[] = { "hud", "orbital", "pop_light", "pop_dark", "ps4" };
                 for (int di = 0; di < 5; ++di) {
@@ -492,6 +573,11 @@ inline void save()
     }
     out << "orbital_hue=" << s.orbital_hue << "\n";
     out << "home_alpha=" << s.home_alpha << "\n";
+    if (s.trophy_icon_set >= 0 && s.trophy_icon_set <= 7) {
+        out << "trophy_icon_set=" << (char)('a' + s.trophy_icon_set) << "\n";
+    } else {
+        out << "trophy_icon_set=drawn\n";
+    }
 }
 
 // List .wav file names (not paths) inside the shared notification_sounds/ folder
@@ -1051,7 +1137,8 @@ void Steam_Overlay::create_fonts()
     // glyphs for the popup settings panel / exit button / preview (Phase 1)
     font_builder.AddText("ポップアップ設定表示位置左上右左下右通知サウンドデフォルト（今までの音）なし無音試聴一覧を更新音量表示時間秒透明度不透明大きさプレビュー：トロフィー名を獲得しました！は自動で保存されますゲームを終了するデザインオービタル・リングスマホ通知風ライトダークアニメーションスライドフェード拡大一段目の縦位置背景の透過率");
     font_builder.AddText("フォント設定上段下段の文字サイズ上下位置リセットオービタル色相をデザインごとに保存されます現在");
-    font_builder.AddText("隠しトロフィークリックで表示");
+    font_builder.AddText("隠しトロフィークリックで表示最近まだありません");
+    font_builder.AddText("トロフィー画像リアルゲームアイコンフラットファンタジーメダル六角バッヂロゼット盾描画カップ");
     // glyphs for trophy metadata descriptions (shared trophy_metadata/<appid>.json)
     for (const auto &kv : popup_cfg::trophy_metadata(settings->get_local_game_id().AppID())) {
         if (!kv.second.description.empty()) font_builder.AddText(kv.second.description.c_str());
@@ -2022,11 +2109,13 @@ void Steam_Overlay::build_notifications(float width, float height)
                         // falling back to game-side trophy_grades.json
                         ImU32 cup = COL(205,130,80,255);
                         ImU32 cup_dark = COL(180,110,65,255);
+                        int ach_grade_val = 0; // bronze unless metadata says otherwise
                         {
                             const auto &meta_map = popup_cfg::trophy_metadata(
                                 settings->get_local_game_id().AppID());
                             auto mit = meta_map.find(ach.name);
                             if (mit != meta_map.end() && mit->second.grade >= 0) {
+                                ach_grade_val = mit->second.grade;
                                 if (mit->second.grade == 1) { cup = COL(205,215,228,255); cup_dark = COL(160,175,195,255); }
                                 else if (mit->second.grade == 2) { cup = COL(232,199,106,255); cup_dark = COL(190,150,60,255); }
                                 else if (mit->second.grade == 3) { cup = COL(170,220,255,255); cup_dark = COL(120,180,230,255); }
@@ -2045,9 +2134,9 @@ void Steam_Overlay::build_notifications(float width, float height)
                                 auto gpos = grades_cache.find("\"grade\"", pos);
                                 if (gpos != std::string::npos) {
                                     auto sub = grades_cache.substr(gpos, 40);
-                                    if (sub.find("silver") != std::string::npos) { cup = COL(205,215,228,255); cup_dark = COL(160,175,195,255); }
-                                    else if (sub.find("gold") != std::string::npos) { cup = COL(232,199,106,255); cup_dark = COL(190,150,60,255); }
-                                    else if (sub.find("platinum") != std::string::npos) { cup = COL(170,220,255,255); cup_dark = COL(120,180,230,255); }
+                                if (sub.find("silver") != std::string::npos) { cup = COL(205,215,228,255); cup_dark = COL(160,175,195,255); ach_grade_val = 1; }
+                                    else if (sub.find("gold") != std::string::npos) { cup = COL(232,199,106,255); cup_dark = COL(190,150,60,255); ach_grade_val = 2; }
+                                    else if (sub.find("platinum") != std::string::npos) { cup = COL(170,220,255,255); cup_dark = COL(120,180,230,255); ach_grade_val = 3; }
                                 }
                             }
                         }
@@ -2060,6 +2149,20 @@ void Steam_Overlay::build_notifications(float width, float height)
                             dl->PathArcTo(Q(17,-13), 9*sc*zoom*s, -1.57f, 1.57f, 24); dl->PathStroke(col, 0, 3.0f*sc*zoom*s);
                             dl->AddRectFilled(Q(-3,2), Q(3,14), col);
                             dl->AddRectFilled(Q(-13,14), Q(13,19), col_dark);
+                        };
+                        // rank icon image at the cup spot (492,52), drawn-cup fallback
+                        auto draw_rank = [&]() {
+                            bool platinum_tint = false;
+                            unsigned long long tex = popup_cfg::trophy_icon_texture(
+                                _renderer, pcfg2.trophy_icon_set, ach_grade_val, &platinum_tint);
+                            if (tex) {
+                                const ImU32 tint = platinum_tint
+                                    ? COL(190,225,255,255) : COL(255,255,255,255);
+                                dl->AddImage(tex, P(492 - 36, 52 - 36), P(492 + 36, 52 + 36),
+                                             ImVec2(0,0), ImVec2(1,1), tint);
+                            } else {
+                                draw_cup(492, 52, 1.0f, cup, cup_dark);
+                            }
                         };
                         auto draw_icon = [&](float x0, float y0, float x1, float y1, float rounding) {
                             if (ach.icon && ach.icon->GetResourceId() != 0) {
@@ -2121,7 +2224,7 @@ void Steam_Overlay::build_notifications(float width, float height)
                             }
                             dl->AddLine(P(118,26), P(118,78), HCOL(220,232,255,200), 1.0f);
                             draw_icon(26, 20, 90, 84, 8);
-                            draw_cup(492, 52, 1.0f, cup, cup_dark);
+                            draw_rank();
                             draw_texts(136, 466, COL(255,255,255,255), COL(230,238,248,255), true);
                         } else if (design == 2 || design == 3) {
                             // --- Smartphone pop (light / dark) ---
@@ -2138,7 +2241,7 @@ void Steam_Overlay::build_notifications(float width, float height)
                             draw_icon(26, 20, 90, 84, 16);
                             dl->AddRect(P(26,20), P(90,84),
                                         dark ? COL(255,255,255,40) : COL(0,0,0,28), 16*sc*zoom, 0, 1.0f);
-                            draw_cup(492, 52, 1.0f, cup, cup_dark);
+                            draw_rank();
                             draw_texts(108, 466,
                                        dark ? COL(255,255,255,255) : COL(24,26,32,255),
                                        dark ? COL(180,186,198,255) : COL(110,116,128,255),
@@ -2197,7 +2300,7 @@ void Steam_Overlay::build_notifications(float width, float height)
                                             ImVec2(cc.x+50*sc*zoom*cosf(a), cc.y+50*sc*zoom*sinf(a)), silver, 1.0f); }
                             dl->AddLine(P(118,26), P(118,78), COL(255,255,255,140), 1.0f);
                             draw_icon(26, 20, 90, 84, 8);
-                            draw_cup(492, 52, 1.0f, cup, cup_dark);
+                            draw_rank();
                             draw_texts(136, 466, COL(255,255,255,255), COL(230,238,248,255), true);
                         }
                         ImGui::Dummy(ImVec2(1.0f, 1.0f));
@@ -2848,6 +2951,8 @@ void Steam_Overlay::render_main_window()
         int grade_total[4] = {0, 0, 0, 0};    // bronze, silver, gold, platinum
         int grade_unlocked[4] = {0, 0, 0, 0};
         std::vector<size_t> progress_idx{};
+        std::vector<size_t> recent_idx{}; // most recent unlocked (<=6)
+        bool has_progress_data = false;
         std::vector<size_t> ach_idx{};
         std::unordered_map<std::string, int> grades{};
         bool grades_loaded = false;
@@ -2979,9 +3084,11 @@ void Steam_Overlay::render_main_window()
             st.unlocked = 0;
             for (int g = 0; g < 4; ++g) st.grade_total[g] = st.grade_unlocked[g] = 0;
             st.progress_idx.clear();
+            st.has_progress_data = false;
             std::vector<size_t> unlocked_idx, locked_idx;
             for (size_t i = 0; i < achievements.size(); ++i) {
                 const auto &ach = achievements[i];
+                if (ach.max_progress > 0) st.has_progress_data = true;
                 auto git = st.grades.find(ach.name);
                 const int grade = (git != st.grades.end()) ? git->second : 0; // default bronze
                 st.grade_total[grade]++;
@@ -3014,6 +3121,8 @@ void Steam_Overlay::render_main_window()
                     if (ra != rb) return ra > rb;
                     return aa.unlock_percentage > bb.unlock_percentage;
                 });
+            st.recent_idx.assign(unlocked_idx.begin(),
+                unlocked_idx.begin() + std::min<size_t>(unlocked_idx.size(), 6));
             st.ach_idx.clear();
             st.ach_idx.insert(st.ach_idx.end(), unlocked_idx.begin(), unlocked_idx.end());
             st.ach_idx.insert(st.ach_idx.end(), locked_idx.begin(), locked_idx.end());
@@ -3169,6 +3278,39 @@ void Steam_Overlay::render_main_window()
             auto it = st.grades.find(ach.name);
             return (it != st.grades.end()) ? it->second : 0;
         };
+        // Trophy rank icon image (selected set) centered at design
+        // coords (cx, cy) with the given full size; falls back to the
+        // drawn cup when the set is "drawn" or the PNG is unavailable.
+        auto draw_rank_icon = [&](ImDrawList *target, float cx, float cy, float size,
+                                  int grade, float fade_a, float cup_scale) {
+            bool platinum_tint = false;
+            unsigned long long tex = popup_cfg::trophy_icon_texture(
+                _renderer, pcfg.trophy_icon_set, grade, &platinum_tint);
+            if (tex) {
+                const float half = size * 0.5f;
+                const ImU32 tint = platinum_tint
+                    ? COL(190, 225, 255, (int)(255.0f * fade_a))
+                    : COL(255, 255, 255, (int)(255.0f * fade_a));
+                target->AddImage(tex, ImVec2(X(cx - half), Y(cy - half)),
+                                 ImVec2(X(cx + half), Y(cy + half)),
+                                 ImVec2(0, 0), ImVec2(1, 1), tint);
+            } else if (target == dl) {
+                draw_cup(cx, cy, cup_scale, grade_color(grade, fade_a));
+            } else {
+                // child-window draw list (progress card): same cup shape
+                const ImU32 cup = grade_color(grade, fade_a);
+                auto Q = [&](float dx, float dy) {
+                    return ImVec2(X(cx + dx * cup_scale), Y(cy + dy * cup_scale));
+                };
+                target->AddQuadFilled(Q(-16, -24), Q(16, -24), Q(11, 2), Q(-11, 2), cup);
+                target->PathArcTo(Q(-17, -13), 9.0f * sx * cup_scale, 1.57f, 4.71f, 24);
+                target->PathStroke(cup, 0, 3.0f * sx * cup_scale);
+                target->PathArcTo(Q(17, -13), 9.0f * sx * cup_scale, -1.57f, 1.57f, 24);
+                target->PathStroke(cup, 0, 3.0f * sx * cup_scale);
+                target->AddRectFilled(Q(-3, 2), Q(3, 14), cup);
+                target->AddRectFilled(Q(-13, 14), Q(13, 19), cup);
+            }
+        };
         // segmented control; returns true when the selection changed
         auto segmented = [&](const char *id, float x, float y, float w, float h,
                              const char *const *labels, int count, int &sel) {
@@ -3296,7 +3438,7 @@ void Steam_Overlay::render_main_window()
                                   COL(255, 255, 255, 22), 18.0f * sx);
                 dl->AddRect(ImVec2(X(gx), Y(348)), ImVec2(X(gx + 208), Y(476)),
                             edge_col(1.0f), 18.0f * sx, 0, 1.0f);
-                draw_cup(gx + 104, 388, 1.0f, grade_color(grade, 1.0f));
+                draw_rank_icon(dl, gx + 104, 386, 62.0f, grade, 1.0f, 1.0f);
                 snprintf(buf, sizeof(buf), "%d / %d", st.grade_unlocked[grade], st.grade_total[grade]);
                 draw_text(gx + 104, 418, 26.0f, text_col(1.0f), buf, 1);
                 draw_text(gx + 104, 448, 18.0f, sub_col(1.0f), grade_labels[i], 1);
@@ -3306,7 +3448,41 @@ void Steam_Overlay::render_main_window()
             }
         }
 
-        // ---------- left: progress card (wheel scroll + click) ----------
+        // ---------- left: progress card, or recent trophies fallback ----------
+        if (!st.has_progress_data) {
+            // The game provides no progress stats: show recently unlocked
+            // trophies instead. Click behaves like the aggregate card.
+            const bool hovered = mouse_in(64, 542, 760, 386);
+            draw_card(64, 542, 760, 386, 1.0f, st.screen == HomeScreen::AchList, hovered);
+            draw_text_bold(104, 570, 30.0f, text_col(1.0f), "最近獲得したトロフィー");
+            if (st.recent_idx.empty()) {
+                draw_text(104, 640, 20.0f, sub_col(1.0f), "まだ獲得したトロフィーはありません");
+            }
+            for (size_t i = 0; i < st.recent_idx.size(); ++i) {
+                const auto &ach = achievements[st.recent_idx[i]];
+                const float ry = 626.0f + 46.0f * (float)i;
+                draw_rank_icon(dl, 128, ry + 16, 38.0f, ach_grade(ach), 1.0f, 0.62f);
+                dl->PushClipRect(ImVec2(X(166), Y(ry)), ImVec2(X(560), Y(ry + 34)), true);
+                draw_text(166, ry, 23.0f, text_col(1.0f), ach.title);
+                dl->PopClipRect();
+                if (ach.unlock_time > 0) {
+                    char date_buf[64]{};
+                    time_t unlock_time = (time_t)ach.unlock_time;
+                    struct tm unlock_tm{};
+#ifdef _MSC_VER
+                    localtime_s(&unlock_tm, &unlock_time);
+#else
+                    localtime_r(&unlock_time, &unlock_tm);
+#endif
+                    if (std::strftime(date_buf, sizeof(date_buf), "%Y/%m/%d %H:%M", &unlock_tm)) {
+                        draw_text(784, ry + 2, 20.0f, sub_col(1.0f), date_buf, 2);
+                    }
+                }
+            }
+            if (hovered && ImGui::IsMouseClicked(0)) {
+                set_screen(HomeScreen::AchList);
+            }
+        } else
         {
             const bool hovered = mouse_in(64, 542, 760, 386);
             draw_card(64, 542, 760, 386, 1.0f, st.screen == HomeScreen::Progress, hovered);
@@ -3325,17 +3501,7 @@ void Steam_Overlay::render_main_window()
                     const float ry = 624.0f + row_h * (float)i - scroll / sy;
                     if (ry + row_h < 624.0f || ry > 912.0f) continue;
                     auto P = [&](float x, float y) { return ImVec2(X(x), Y(y)); };
-                    // cup
-                    const ImU32 cup = grade_color(ach_grade(ach), 1.0f);
-                    const float cx = 128.0f, cy = ry + 24.0f, cs = 0.62f;
-                    auto Q = [&](float dx, float dy) { return P(cx + dx * cs, cy + dy * cs); };
-                    cdl->AddQuadFilled(Q(-16, -24), Q(16, -24), Q(11, 2), Q(-11, 2), cup);
-                    cdl->PathArcTo(Q(-17, -13), 9.0f * sx * cs, 1.57f, 4.71f, 24);
-                    cdl->PathStroke(cup, 0, 3.0f * sx * cs);
-                    cdl->PathArcTo(Q(17, -13), 9.0f * sx * cs, -1.57f, 1.57f, 24);
-                    cdl->PathStroke(cup, 0, 3.0f * sx * cs);
-                    cdl->AddRectFilled(Q(-3, 2), Q(3, 14), cup);
-                    cdl->AddRectFilled(Q(-13, 14), Q(13, 19), cup);
+                    draw_rank_icon(cdl, 128.0f, ry + 24.0f, 38.0f, ach_grade(ach), 1.0f, 0.62f);
                     // title / description (clipped to the text column)
                     cdl->PushClipRect(P(166, ry), P(452, ry + 62), true);
                     cdl->AddText(font_default, 23.0f * sx, P(166, ry), text_col(1.0f), ach.title.c_str());
@@ -3380,6 +3546,26 @@ void Steam_Overlay::render_main_window()
             ImGui::EndChild();
             if (hovered && ImGui::IsMouseClicked(0)) {
                 set_screen(HomeScreen::Progress);
+            }
+        }
+
+
+        // Clicking empty area (outside every card/panel) in a detail
+        // screen returns to the initial screen. Guarded so panel/tile/
+        // control clicks, open popups, legacy windows and showing
+        // notifications (incl. popup preview) never trigger it.
+        if (st.screen != HomeScreen::Home && ImGui::IsMouseClicked(0) &&
+            !show_settings && !show_user_info && !show_notification_history &&
+            !st.show_friends_window && !show_screenshots_window &&
+            !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
+            !mouse_in(64, 184, 760, 330) && !mouse_in(64, 542, 760, 386) &&
+            !mouse_in(856, 184, 848, 744)) {
+            bool notification_showing = false;
+            for (auto &noti : notifications) {
+                if (!noti.expired) { notification_showing = true; break; }
+            }
+            if (!notification_showing) {
+                set_screen(HomeScreen::Home);
             }
         }
 
@@ -3496,6 +3682,36 @@ void Steam_Overlay::render_main_window()
                             ImGui::SameLine();
                         }
                         ImGui::BeginGroup();
+                        {
+                            // small rank icon (gold/silver/bronze) left of title
+                            ImDrawList *rdl = ImGui::GetWindowDrawList();
+                            const ImVec2 tp = ImGui::GetCursorScreenPos();
+                            bool platinum_tint = false;
+                            unsigned long long rank_tex = popup_cfg::trophy_icon_texture(
+                                _renderer, pcfg.trophy_icon_set, ach_grade(ach), &platinum_tint);
+                            if (rank_tex) {
+                                const ImU32 tint = platinum_tint
+                                    ? COL(190, 225, 255, (int)(255.0f * fade))
+                                    : COL(255, 255, 255, (int)(255.0f * fade));
+                                rdl->AddImage(rank_tex, tp,
+                                              ImVec2(tp.x + X(32), tp.y + Y(32)),
+                                              ImVec2(0, 0), ImVec2(1, 1), tint);
+                            } else {
+                                const ImU32 cup = grade_color(ach_grade(ach), fade);
+                                const float cx = tp.x + X(15), cy = tp.y + Y(15), cs = 0.55f;
+                                auto Q = [&](float dx, float dy) {
+                                    return ImVec2(cx + X(dx * cs), cy + Y(dy * cs));
+                                };
+                                rdl->AddQuadFilled(Q(-16, -24), Q(16, -24), Q(11, 2), Q(-11, 2), cup);
+                                rdl->PathArcTo(Q(-17, -13), 9.0f * sx * cs, 1.57f, 4.71f, 24);
+                                rdl->PathStroke(cup, 0, 3.0f * sx * cs);
+                                rdl->PathArcTo(Q(17, -13), 9.0f * sx * cs, -1.57f, 1.57f, 24);
+                                rdl->PathStroke(cup, 0, 3.0f * sx * cs);
+                                rdl->AddRectFilled(Q(-3, 2), Q(3, 14), cup);
+                                rdl->AddRectFilled(Q(-13, 14), Q(13, 19), cup);
+                            }
+                            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + X(38));
+                        }
                         if (hidden) {
                             ImGui::PushFont(font_ach_title ? font_ach_title : NULL, 21.0f * sx);
                             ImGui::Text("%s", "隠しトロフィー");
@@ -3518,7 +3734,7 @@ void Steam_Overlay::render_main_window()
 #else
                                 localtime_r(&unlock_time, &unlock_tm);
 #endif
-                                if (!std::strftime(date_buf, sizeof(date_buf), "%Y/%m/%d", &unlock_tm)) {
+                                if (!std::strftime(date_buf, sizeof(date_buf), "%Y/%m/%d %H:%M", &unlock_tm)) {
                                     date_buf[0] = '\0';
                                 }
                                 snprintf(buf, sizeof(buf), "獲得済み %s", date_buf);
@@ -3569,12 +3785,14 @@ void Steam_Overlay::render_main_window()
                     // tab switch only, nothing to save
                 }
                 if (st.popup_tab == 0) {
-                    // dropdown selectors (same form as the sound selector)
-                    auto combo_row = [&](const char *id, float y, const char *label,
-                                         const char *const *labels, int count, int &sel) {
-                        draw_text_bold(896, y, 21.0f, text_col(fade), label);
-                        ImGui::SetCursorPos(ImVec2(X(896), Y(y + 34.0f)));
-                        ImGui::PushItemWidth(X(768));
+                    // dropdown selectors in a compact two-column grid
+                    // (デザイン|アニメーション, 表示位置|通知サウンド below)
+                    auto combo_at = [&](const char *id, float x, float y, float w,
+                                        const char *label,
+                                        const char *const *labels, int count, int &sel) {
+                        draw_text_bold(x, y, 21.0f, text_col(fade), label);
+                        ImGui::SetCursorPos(ImVec2(X(x), Y(y + 34.0f)));
+                        ImGui::PushItemWidth(X(w));
                         ImGui::PushFont(NULL, 20.0f * sx);
                         const bool changed = ImGui::Combo(id, &sel, labels, count);
                         ImGui::PopFont();
@@ -3584,47 +3802,47 @@ void Steam_Overlay::render_main_window()
                     static const char *design_labels[] = {
                         "HUD", "軌道リング", "通知・明", "通知・暗", "PS4風"
                     };
-                    if (combo_row("##home_popup_design", 366, "デザイン", design_labels, 5, pcfg.design)) {
+                    if (combo_at("##home_popup_design", 896, 372, 368, "デザイン", design_labels, 5, pcfg.design)) {
                         popup_cfg::save();
                         refresh_preview_if_active();
                     }
                     static const char *anim_labels[] = {"スライド", "フェード", "拡大", "なし"};
-                    if (combo_row("##home_popup_anim", 452, "アニメーション", anim_labels, 4, pcfg.animation)) {
+                    if (combo_at("##home_popup_anim", 1296, 372, 368, "アニメーション", anim_labels, 4, pcfg.animation)) {
                         popup_cfg::save();
                         refresh_preview_if_active();
                     }
                     static const char *pos_labels[] = {"左上", "右上", "左下", "右下"};
-                    if (combo_row("##home_popup_pos", 538, "表示位置", pos_labels, 4, pcfg.position)) {
+                    if (combo_at("##home_popup_pos", 896, 466, 368, "表示位置", pos_labels, 4, pcfg.position)) {
                         popup_cfg::save();
                         refresh_preview_if_active();
                     }
                     {
                         char buf[32]{};
                         snprintf(buf, sizeof(buf), "%.1f秒", pcfg.duration_sec);
-                        if (slider_float("home_popup_duration", 896, 624, 368, "表示時間",
+                        if (slider_float("home_popup_duration", 896, 560, 368, "表示時間",
                                 &pcfg.duration_sec, 2.0f, 15.0f, "%.1f", buf)) {
                             popup_cfg::save();
                             refresh_preview_if_active();
                         }
                         float opacity_pct = pcfg.opacity * 100.0f;
                         snprintf(buf, sizeof(buf), "%.0f%%", opacity_pct);
-                        const bool done = slider_float("home_popup_opacity", 1296, 624, 368, "背景の透過率",
+                        const bool done = slider_float("home_popup_opacity", 1296, 560, 368, "背景の透過率",
                                 &opacity_pct, 0.0f, 100.0f, "%.0f", buf);
                         pcfg.opacity = opacity_pct / 100.0f;
                         if (done) { popup_cfg::save(); refresh_preview_if_active(); }
                         float scale_pct = pcfg.scale * 100.0f;
                         snprintf(buf, sizeof(buf), "%.0f%%", scale_pct);
-                        const bool done2 = slider_float("home_popup_scale", 896, 702, 368, "大きさ",
+                        const bool done2 = slider_float("home_popup_scale", 896, 648, 368, "大きさ",
                                 &scale_pct, 70.0f, 150.0f, "%.0f", buf);
                         pcfg.scale = scale_pct / 100.0f;
                         if (done2) { popup_cfg::save(); refresh_preview_if_active(); }
                         snprintf(buf, sizeof(buf), "%.0f", pcfg.orbital_hue);
-                        if (slider_float("home_popup_hue", 1296, 702, 260, "オービタルの色相",
+                        if (slider_float("home_popup_hue", 1296, 648, 260, "オービタルの色相",
                                 &pcfg.orbital_hue, 0.0f, 360.0f, "%.0f", buf)) {
                             popup_cfg::save();
                             refresh_preview_if_active();
                         }
-                        ImGui::SetCursorPos(ImVec2(X(1572), Y(732)));
+                        ImGui::SetCursorPos(ImVec2(X(1572), Y(678)));
                         ImGui::PushFont(NULL, 17.0f * sx);
                         if (ImGui::Button("リセット##home_hue_reset", ImVec2(X(92), Y(36)))) {
                             pcfg.orbital_hue = popup_cfg::orbital_default_hue;
@@ -3633,9 +3851,9 @@ void Steam_Overlay::render_main_window()
                         }
                         ImGui::PopFont();
                     }
-                    // notification sound: selector + audition/refresh on one
-                    // row, volume slider on its own row below (no overlap)
-                    draw_text_bold(896, 780, 21.0f, text_col(fade), "通知サウンド");
+                    // notification sound beside 表示位置; audition/refresh
+                    // buttons and the volume slider get their own roomy rows
+                    draw_text_bold(1296, 466, 21.0f, text_col(fade), "通知サウンド");
                     static std::vector<std::string> sound_files;
                     static bool sound_files_loaded = false;
                     if (!sound_files_loaded) {
@@ -3667,8 +3885,8 @@ void Steam_Overlay::render_main_window()
                             (wav_files.end() != wav_data && wav_data->second.size()) ? &wav_data->second : nullptr;
                         popup_cfg::play_selected(default_data);
                     };
-                    ImGui::SetCursorPos(ImVec2(X(896), Y(814)));
-                    ImGui::PushItemWidth(X(460));
+                    ImGui::SetCursorPos(ImVec2(X(1296), Y(500)));
+                    ImGui::PushItemWidth(X(368));
                     ImGui::PushFont(NULL, 19.0f * sx);
                     if (ImGui::Combo("##home_popup_sound", &sound_idx,
                             sound_label_ptrs.data(), (int)sound_label_ptrs.size())) {
@@ -3679,12 +3897,12 @@ void Steam_Overlay::render_main_window()
                         play_current_sound();
                         refresh_preview_if_active();
                     }
-                    ImGui::SetCursorPos(ImVec2(X(1372), Y(814)));
-                    if (ImGui::Button("試聴##home_sound_preview", ImVec2(X(110), Y(40)))) {
+                    ImGui::SetCursorPos(ImVec2(X(1296), Y(756)));
+                    if (ImGui::Button("試聴##home_sound_preview", ImVec2(X(150), Y(44)))) {
                         play_current_sound();
                     }
-                    ImGui::SetCursorPos(ImVec2(X(1498), Y(814)));
-                    if (ImGui::Button("一覧を更新##home_sound_refresh", ImVec2(X(166), Y(40)))) {
+                    ImGui::SetCursorPos(ImVec2(X(1462), Y(756)));
+                    if (ImGui::Button("一覧を更新##home_sound_refresh", ImVec2(X(202), Y(44)))) {
                         sound_files = popup_cfg::scan_sounds();
                     }
                     ImGui::PopFont();
@@ -3692,16 +3910,14 @@ void Steam_Overlay::render_main_window()
                     {
                         char buf[32]{};
                         snprintf(buf, sizeof(buf), "%d%%", pcfg.volume);
-                        if (slider_int("home_popup_volume", 896, 868, 460, "音量",
+                        if (slider_int("home_popup_volume", 896, 736, 368, "音量",
                                 &pcfg.volume, 0, 100, buf)) {
                             popup_cfg::save();
                             play_current_sound();
                         }
                     }
-                    draw_text(1400, 876, 16.0f, sub_col(fade),
-                        "音声ファイルは共通フォルダの");
-                    draw_text(1400, 900, 16.0f, sub_col(fade),
-                        "notification_sounds に入れてください");
+                    draw_text(896, 824, 16.0f, sub_col(fade),
+                        "音声ファイルは共通フォルダの notification_sounds に入れてください");
                 } else {
                     // font tab (per-design values)
                     auto &fset = pcfg.fonts[pcfg.design];
@@ -3824,13 +4040,36 @@ void Steam_Overlay::render_main_window()
                     (int)(sizeof(valid_languages) / sizeof(valid_languages[0])), 5);
                 ImGui::PopFont();
                 ImGui::PopItemWidth();
-                ImGui::SetCursorPos(ImVec2(X(1296), Y(718)));
+                // trophy rank icon set selector (applies immediately)
+                draw_text_bold(1296, 682, 21.0f, text_col(fade), "トロフィー画像");
+                {
+                    static const char *icon_set_labels[] = {
+                        "A リアル", "B ゲームアイコン", "C フラット", "D ファンタジー",
+                        "E メダル", "F 六角バッヂ", "G ロゼット", "H 盾バッヂ",
+                        "描画カップ"
+                    };
+                    ImGui::SetCursorPos(ImVec2(X(1296), Y(716)));
+                    ImGui::PushItemWidth(X(368));
+                    ImGui::PushFont(NULL, 20.0f * sx);
+                    if (ImGui::Combo("##home_master_icon_set", &pcfg.trophy_icon_set,
+                                     icon_set_labels, 9)) {
+                        popup_cfg::trophy_icon_retry(pcfg.trophy_icon_set);
+                        popup_cfg::save();
+                    }
+                    ImGui::PopFont();
+                    ImGui::PopItemWidth();
+                    // preview of the selected set (gold / silver / bronze)
+                    draw_rank_icon(dl, 1328, 800, 56.0f, 2, fade, 0.9f);
+                    draw_rank_icon(dl, 1408, 800, 56.0f, 1, fade, 0.9f);
+                    draw_rank_icon(dl, 1488, 800, 56.0f, 0, fade, 0.9f);
+                }
+                ImGui::SetCursorPos(ImVec2(X(1296), Y(848)));
                 ImGui::PushFont(NULL, 19.0f * sx);
                 if (ImGui::Button("保存##home_master_save", ImVec2(X(160), Y(44)))) {
                     save_settings = true;
                 }
                 ImGui::PopFont();
-                draw_text(1296, 778, 17.0f, sub_col(fade), "言語の変更は再起動後に反映されます");
+                draw_text(1472, 860, 17.0f, sub_col(fade), "言語の変更は再起動後に反映されます");
             } else if (st.screen == HomeScreen::Other) {
                 struct Entry { const char *label; const char *desc; int action; };
                 static const Entry entries[] = {
