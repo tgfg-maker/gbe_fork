@@ -2502,6 +2502,234 @@ bool Steam_Overlay::try_load_ach_icon(Overlay_Achievement &ach, bool achieved, b
 }
 
 // Try to make this function as short as possible or it might affect game's fps.
+void Steam_Overlay::overlay_render_proc()
+{
+    std::lock_guard lock(overlay_mutex);
+
+    if (!Ready()) return;
+
+    // Process achievement queue to show scheduled notifications
+    process_achievement_queue();
+
+    // -- Screenshot hotkey detection --
+    if (_renderer && settings->enable_screenshot && !screenshot_keys.empty()) {
+#ifdef __WINDOWS__
+        // Only respond when the game window is focused
+        bool screenshot_focused = true;
+        {
+            HWND fg = GetForegroundWindow();
+            if (fg) {
+                DWORD fg_pid = 0;
+                GetWindowThreadProcessId(fg, &fg_pid);
+                if (fg_pid != GetCurrentProcessId())
+                    screenshot_focused = false;
+            }
+        }
+
+        if (screenshot_focused) {
+            // Map ToggleKey to Windows VK codes and check state
+            auto toggleKeyToVK = [](InGameOverlay::ToggleKey key) -> int {
+                switch (key) {
+                    case InGameOverlay::ToggleKey::SHIFT: return VK_SHIFT;
+                    case InGameOverlay::ToggleKey::CTRL:  return VK_CONTROL;
+                    case InGameOverlay::ToggleKey::ALT:   return VK_MENU;
+                    case InGameOverlay::ToggleKey::TAB:   return VK_TAB;
+                    case InGameOverlay::ToggleKey::F1:    return VK_F1;
+                    case InGameOverlay::ToggleKey::F2:    return VK_F2;
+                    case InGameOverlay::ToggleKey::F3:    return VK_F3;
+                    case InGameOverlay::ToggleKey::F4:    return VK_F4;
+                    case InGameOverlay::ToggleKey::F5:    return VK_F5;
+                    case InGameOverlay::ToggleKey::F6:    return VK_F6;
+                    case InGameOverlay::ToggleKey::F7:    return VK_F7;
+                    case InGameOverlay::ToggleKey::F8:    return VK_F8;
+                    case InGameOverlay::ToggleKey::F9:    return VK_F9;
+                    case InGameOverlay::ToggleKey::F10:   return VK_F10;
+                    case InGameOverlay::ToggleKey::F11:   return VK_F11;
+                    case InGameOverlay::ToggleKey::F12:   return VK_F12;
+                    default: return 0;
+                }
+            };
+
+            bool all_pressed = true;
+            for (auto k : screenshot_keys) {
+                int vk = toggleKeyToVK(k);
+                if (!vk || !(GetAsyncKeyState(vk) & 0x8000)) {
+                    all_pressed = false;
+                    break;
+                }
+            }
+
+            // Rising edge detection + cooldown (1 second).
+            // `prev_initialized` ensures we don't fire a false trigger on the first call when the
+            // user happens to be holding the hotkey when the overlay is first loaded.
+            static bool prev_screenshot_keys = false;
+            static bool prev_initialized = false;
+            static std::chrono::steady_clock::time_point last_screenshot_time_local{};
+            auto now_local = std::chrono::steady_clock::now();
+            bool rising_edge = false;
+            if (prev_initialized) {
+                rising_edge = all_pressed && !prev_screenshot_keys;
+            }
+            prev_screenshot_keys = all_pressed;
+            prev_initialized = true;
+
+            if (rising_edge && (now_local - last_screenshot_time_local) > std::chrono::seconds(1)) {
+                last_screenshot_time_local = now_local;
+                PRINT_DEBUG("Screenshot hotkey triggered");
+                _renderer->TakeScreenshot(InGameOverlay::ScreenshotType_t::BeforeOverlay);
+            }
+        }
+#else
+        // Non-Windows: use ToggleKey to ImGui mapping
+        auto toggleKeyToImGui = [](InGameOverlay::ToggleKey key) -> ImGuiKey {
+            switch (key) {
+                case InGameOverlay::ToggleKey::SHIFT: return ImGuiKey_LeftShift;
+                case InGameOverlay::ToggleKey::CTRL:  return ImGuiKey_LeftCtrl;
+                case InGameOverlay::ToggleKey::ALT:   return ImGuiKey_LeftAlt;
+                case InGameOverlay::ToggleKey::TAB:   return ImGuiKey_Tab;
+                case InGameOverlay::ToggleKey::F1:    return ImGuiKey_F1;
+                case InGameOverlay::ToggleKey::F2:    return ImGuiKey_F2;
+                case InGameOverlay::ToggleKey::F3:    return ImGuiKey_F3;
+                case InGameOverlay::ToggleKey::F4:    return ImGuiKey_F4;
+                case InGameOverlay::ToggleKey::F5:    return ImGuiKey_F5;
+                case InGameOverlay::ToggleKey::F6:    return ImGuiKey_F6;
+                case InGameOverlay::ToggleKey::F7:    return ImGuiKey_F7;
+                case InGameOverlay::ToggleKey::F8:    return ImGuiKey_F8;
+                case InGameOverlay::ToggleKey::F9:    return ImGuiKey_F9;
+                case InGameOverlay::ToggleKey::F10:   return ImGuiKey_F10;
+                case InGameOverlay::ToggleKey::F11:   return ImGuiKey_F11;
+                case InGameOverlay::ToggleKey::F12:   return ImGuiKey_F12;
+                default: return ImGuiKey_None;
+            }
+        };
+
+        bool all_pressed = true;
+        for (auto k : screenshot_keys) {
+            ImGuiKey ik = toggleKeyToImGui(k);
+            if (ik == ImGuiKey_None || !ImGui::IsKeyDown(ik)) {
+                all_pressed = false;
+                break;
+            }
+        }
+
+        // Rising edge detection + cooldown (1 second). Skip the first frame so we don't
+        // trigger a false-positive if the user is already holding the hotkey.
+        static bool prev_screenshot_keys = false;
+        static bool prev_initialized = false;
+        static std::chrono::steady_clock::time_point last_screenshot_time_local{};
+        auto now_local = std::chrono::steady_clock::now();
+        bool rising_edge = false;
+        if (prev_initialized) {
+            rising_edge = all_pressed && !prev_screenshot_keys;
+        }
+        prev_screenshot_keys = all_pressed;
+        prev_initialized = true;
+
+        if (rising_edge && (now_local - last_screenshot_time_local) > std::chrono::seconds(1)) {
+            last_screenshot_time_local = now_local;
+            PRINT_DEBUG("Screenshot hotkey triggered");
+            _renderer->TakeScreenshot(InGameOverlay::ScreenshotType_t::BeforeOverlay);
+        }
+#endif
+    }
+
+    // Process any captured screenshots and save them to disk
+    process_captured_screenshots();
+
+    if (show_overlay) {
+        render_main_window();
+        render_gallery_window();
+    }
+
+    // Pinned screenshot (always rendered when active, click-through when overlay closed)
+    render_pinned_screenshot();
+
+    if (notifications.size()) {
+        ImGuiIO &io = ImGui::GetIO();
+        build_notifications(io.DisplaySize.x, io.DisplaySize.y);
+    }
+
+    if (stats.show_any_stats()) {
+        stats.render_stats(current_language);
+    }
+
+    load_next_ach_icon();
+}
+
+uint32 Steam_Overlay::apply_global_style_color()
+{
+    uint32 style_color_stack = 0;
+    if ((settings->overlay_appearance.background_r >= 0) &&
+        (settings->overlay_appearance.background_g >= 0) &&
+        (settings->overlay_appearance.background_b >= 0) &&
+        (settings->overlay_appearance.background_a >= 0)) {
+        ImVec4 colorSet = ImVec4(
+            settings->overlay_appearance.background_r,
+            settings->overlay_appearance.background_g,
+            settings->overlay_appearance.background_b,
+            settings->overlay_appearance.background_a
+        );
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, colorSet);
+        style_color_stack += 1;
+    }
+
+    if ((settings->overlay_appearance.element_r >= 0) &&
+        (settings->overlay_appearance.element_g >= 0) &&
+        (settings->overlay_appearance.element_b >= 0) &&
+        (settings->overlay_appearance.element_a >= 0)) {
+        ImVec4 colorSet = ImVec4(
+            settings->overlay_appearance.element_r,
+            settings->overlay_appearance.element_g,
+            settings->overlay_appearance.element_b,
+            settings->overlay_appearance.element_a
+        );
+        ImGui::PushStyleColor(ImGuiCol_TitleBgActive, colorSet);
+        ImGui::PushStyleColor(ImGuiCol_Button, colorSet);
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, colorSet);
+        ImGui::PushStyleColor(ImGuiCol_ResizeGrip, colorSet);
+        style_color_stack += 4;
+    }
+
+    if ((settings->overlay_appearance.element_hovered_r >= 0) &&
+        (settings->overlay_appearance.element_hovered_g >= 0) &&
+        (settings->overlay_appearance.element_hovered_b >= 0) &&
+        (settings->overlay_appearance.element_hovered_a >= 0)) {
+        ImVec4 colorSet = ImVec4(
+            settings->overlay_appearance.element_hovered_r,
+            settings->overlay_appearance.element_hovered_g,
+            settings->overlay_appearance.element_hovered_b,
+            settings->overlay_appearance.element_hovered_a
+        );
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colorSet);
+        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, colorSet);
+        ImGui::PushStyleColor(ImGuiCol_ResizeGripHovered, colorSet);
+        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, colorSet);
+        style_color_stack += 4;
+    }
+
+    if ((settings->overlay_appearance.element_active_r >= 0) &&
+        (settings->overlay_appearance.element_active_g >= 0) &&
+        (settings->overlay_appearance.element_active_b >= 0) &&
+        (settings->overlay_appearance.element_active_a >= 0)) {
+        ImVec4 colorSet = ImVec4(
+            settings->overlay_appearance.element_active_r,
+            settings->overlay_appearance.element_active_g,
+            settings->overlay_appearance.element_active_b,
+            settings->overlay_appearance.element_active_a
+        );
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, colorSet);
+        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, colorSet);
+        ImGui::PushStyleColor(ImGuiCol_ResizeGripActive, colorSet);
+        ImGui::PushStyleColor(ImGuiCol_Header, colorSet);
+        ImGui::PushStyleColor(ImGuiCol_HeaderActive, colorSet);
+        style_color_stack += 5;
+    }
+
+    return style_color_stack;
+}
+
+// Try to make this function as short as possible or it might affect game's fps.
+
 //
 // Shift+Tab home UI (2026-12-25 redesign, replaces the old main window,
 // achievement window, popup settings panel and font window):
