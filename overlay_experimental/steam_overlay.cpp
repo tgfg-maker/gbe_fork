@@ -52,6 +52,12 @@
 
 #define URL_WINDOW_NAME "URL Window"
 
+// Set by ShowOverlay() on a closed->open transition; consumed by
+// render_main_window() to reset the home UI to its initial screen.
+// (A render-time-gap heuristic was used before, but a >500ms frame
+// hitch while the overlay stayed open falsely reset the screen.)
+static bool home_ui_reset_pending = false;
+
 static constexpr int max_window_id = 10000;
 static constexpr int base_notif_window_id  = 0 * max_window_id;
 static constexpr int base_friend_window_id = 1 * max_window_id;
@@ -451,7 +457,9 @@ inline void ensure_loaded(Settings *settings)
     }
 
     migrate_custom_settings_once();
-    std::ifstream in(settings_file_path());
+    // u8path: shared folder may contain non-ANSI characters (e.g. a
+    // Japanese Windows user name); narrow-path streams would fail silently
+    std::ifstream in(std::filesystem::u8path(settings_file_path()));
     if (!in) return; // no file yet: keep defaults, file is created on first change
 
     bool from_file = false;
@@ -550,7 +558,7 @@ inline void save()
         std::error_code ec;
         std::filesystem::create_directories(std::filesystem::u8path(shared_dir()), ec);
     }
-    std::ofstream out(settings_file_path(), std::ios::trunc);
+    std::ofstream out(std::filesystem::u8path(settings_file_path()), std::ios::trunc);
     if (!out) return;
     static const char *pos_names[] = { "top_left", "top_right", "bot_left", "bot_right" };
     out << "; achievement popup settings (edited from the Shift+Tab overlay)\n";
@@ -2943,6 +2951,7 @@ void Steam_Overlay::render_main_window()
         bool initialized = false;
         bool prev_esc = false;
         bool prev_x1 = false;
+        bool blank_press_armed = false; // press started on empty area
         long long last_render_ms = 0;
         // achievement cache
         long long cache_ms = -100000;
@@ -3003,10 +3012,13 @@ void Steam_Overlay::render_main_window()
 #endif
         // Reopening the overlay: start from the home screen and ignore
         // keys/buttons that were already held down when it opened.
+        // Driven by the actual closed->open transition (ShowOverlay),
+        // not by a render time gap: frame hitches while open must not
+        // reset the screen.
         const long long render_now = now_ms();
-        const bool reopened = (render_now - st.last_render_ms > 500);
         st.last_render_ms = render_now;
-        if (reopened) {
+        if (home_ui_reset_pending) {
+            home_ui_reset_pending = false;
             st.screen = HomeScreen::Home;
             st.fade_start_ms = render_now;
             st.prev_esc = esc_down;
@@ -3554,18 +3566,32 @@ void Steam_Overlay::render_main_window()
         // screen returns to the initial screen. Guarded so panel/tile/
         // control clicks, open popups, legacy windows and showing
         // notifications (incl. popup preview) never trigger it.
-        if (st.screen != HomeScreen::Home && ImGui::IsMouseClicked(0) &&
-            !show_settings && !show_user_info && !show_notification_history &&
-            !st.show_friends_window && !show_screenshots_window &&
-            !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
-            !mouse_in(64, 184, 760, 330) && !mouse_in(64, 542, 760, 386) &&
-            !mouse_in(856, 184, 848, 744)) {
-            bool notification_showing = false;
-            for (auto &noti : notifications) {
-                if (!noti.expired) { notification_showing = true; break; }
+        {
+            const bool on_empty = !mouse_in(64, 184, 760, 330) &&
+                                  !mouse_in(64, 542, 760, 386) &&
+                                  !mouse_in(856, 184, 848, 744);
+            const bool blocked = show_settings || show_user_info ||
+                show_notification_history || st.show_friends_window ||
+                show_screenshots_window ||
+                ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+            if (ImGui::IsMouseClicked(0)) {
+                // Arm only when the press itself starts on empty area in
+                // a detail screen; presses on panels/controls disarm.
+                st.blank_press_armed = st.screen != HomeScreen::Home &&
+                                       on_empty && !blocked;
             }
-            if (!notification_showing) {
-                set_screen(HomeScreen::Home);
+            if (ImGui::IsMouseReleased(0)) {
+                if (st.blank_press_armed && st.screen != HomeScreen::Home &&
+                    on_empty && !blocked) {
+                    bool notification_showing = false;
+                    for (auto &noti : notifications) {
+                        if (!noti.expired) { notification_showing = true; break; }
+                    }
+                    if (!notification_showing) {
+                        set_screen(HomeScreen::Home);
+                    }
+                }
+                st.blank_press_armed = false;
             }
         }
 
@@ -4524,6 +4550,7 @@ void Steam_Overlay::ShowOverlay(bool state)
 
     show_overlay = state;
     overlay_state_changed = true;
+    if (state) home_ui_reset_pending = true;
 
     PRINT_DEBUG("%i", (int)state);
 
