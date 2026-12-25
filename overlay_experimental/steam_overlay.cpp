@@ -161,6 +161,7 @@ struct PopupSettings {
     float orbital_hue = 220.0f; // hue of the orbital design's blue elements
     float home_alpha = 0.85f; // Shift+Tab home UI background opacity (master settings)
     int trophy_icon_set = 0; // 0-7 = icon sets a-h, 8 = drawn cup
+    int home_lower_card = -1; // -1=auto (progress if data else recent) 0=recent 1=progress
 };
 constexpr float orbital_default_hue = 220.0f;
 
@@ -519,6 +520,10 @@ inline void ensure_loaded(Settings *settings)
             } else if (key == "home_alpha") {
                 s.home_alpha = std::stof(value);
                 from_file = true;
+            } else if (key == "home_lower_card") {
+                if (value == "recent") s.home_lower_card = 0;
+                else if (value == "progress") s.home_lower_card = 1;
+                from_file = true;
             } else if (key == "trophy_icon_set") {
                 if (value.size() == 1 && value[0] >= 'a' && value[0] <= 'h') {
                     s.trophy_icon_set = value[0] - 'a';
@@ -586,6 +591,8 @@ inline void save()
     } else {
         out << "trophy_icon_set=drawn\n";
     }
+    if (s.home_lower_card == 0) out << "home_lower_card=recent\n";
+    else if (s.home_lower_card == 1) out << "home_lower_card=progress\n";
 }
 
 // List .wav file names (not paths) inside the shared notification_sounds/ folder
@@ -1145,7 +1152,7 @@ void Steam_Overlay::create_fonts()
     // glyphs for the popup settings panel / exit button / preview (Phase 1)
     font_builder.AddText("ポップアップ設定表示位置左上右左下右通知サウンドデフォルト（今までの音）なし無音試聴一覧を更新音量表示時間秒透明度不透明大きさプレビュー：トロフィー名を獲得しました！は自動で保存されますゲームを終了するデザインオービタル・リングスマホ通知風ライトダークアニメーションスライドフェード拡大一段目の縦位置背景の透過率");
     font_builder.AddText("フォント設定上段下段の文字サイズ上下位置リセットオービタル色相をデザインごとに保存されます現在");
-    font_builder.AddText("隠しトロフィークリックで表示最近まだありません");
+    font_builder.AddText("隠しトロフィークリックで表示最近まだありません進捗へ最近へ");
     font_builder.AddText("トロフィー画像リアルゲームアイコンフラットファンタジーメダル六角バッヂロゼット盾描画カップ");
     // glyphs for trophy metadata descriptions (shared trophy_metadata/<appid>.json)
     for (const auto &kv : popup_cfg::trophy_metadata(settings->get_local_game_id().AppID())) {
@@ -3461,12 +3468,33 @@ void Steam_Overlay::render_main_window()
         }
 
         // ---------- left: progress card, or recent trophies fallback ----------
-        if (!st.has_progress_data) {
+        // Manual toggle (top-right of the card header) overrides the
+        // auto choice and persists as home_lower_card in popup_settings.ini.
+        const bool show_progress_card = pcfg.home_lower_card == 1 ||
+            (pcfg.home_lower_card < 0 && st.has_progress_data);
+        const float toggle_x = 668.0f, toggle_y = 562.0f;
+        const float toggle_w = 116.0f, toggle_h = 40.0f;
+        auto draw_lower_card_toggle = [&]() {
+            ImGui::SetCursorPos(ImVec2(X(toggle_x), Y(toggle_y)));
+            ImGui::PushFont(NULL, 19.0f * sx);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 12.0f * sx);
+            if (ImGui::Button(show_progress_card ? "最近へ##home_lower_toggle"
+                                                 : "進捗へ##home_lower_toggle",
+                              ImVec2(X(toggle_w), Y(toggle_h)))) {
+                pcfg.home_lower_card = show_progress_card ? 0 : 1;
+                popup_cfg::save();
+            }
+            ImGui::PopStyleVar();
+            ImGui::PopFont();
+        };
+        const bool toggle_hovered = mouse_in(toggle_x, toggle_y, toggle_w, toggle_h);
+        if (!show_progress_card) {
             // The game provides no progress stats: show recently unlocked
             // trophies instead. Click behaves like the aggregate card.
             const bool hovered = mouse_in(64, 542, 760, 386);
             draw_card(64, 542, 760, 386, 1.0f, st.screen == HomeScreen::AchList, hovered);
             draw_text_bold(104, 570, 30.0f, text_col(1.0f), "最近獲得したトロフィー");
+            draw_lower_card_toggle();
             if (st.recent_idx.empty()) {
                 draw_text(104, 640, 20.0f, sub_col(1.0f), "まだ獲得したトロフィーはありません");
             }
@@ -3491,7 +3519,7 @@ void Steam_Overlay::render_main_window()
                     }
                 }
             }
-            if (hovered && ImGui::IsMouseClicked(0)) {
+            if (hovered && !toggle_hovered && ImGui::IsMouseClicked(0)) {
                 set_screen(HomeScreen::AchList);
             }
         } else
@@ -3499,6 +3527,7 @@ void Steam_Overlay::render_main_window()
             const bool hovered = mouse_in(64, 542, 760, 386);
             draw_card(64, 542, 760, 386, 1.0f, st.screen == HomeScreen::Progress, hovered);
             draw_text_bold(104, 570, 30.0f, text_col(1.0f), "あと少しで取れるトロフィー");
+            draw_lower_card_toggle();
             ImGui::SetCursorPos(ImVec2(X(84), Y(624)));
             if (ImGui::BeginChild("##home_progress", ImVec2(X(720), Y(288)), false,
                     ImGuiWindowFlags_NoScrollbar)) {
@@ -3556,7 +3585,7 @@ void Steam_Overlay::render_main_window()
                 cdl->PopClipRect();
             }
             ImGui::EndChild();
-            if (hovered && ImGui::IsMouseClicked(0)) {
+            if (hovered && !toggle_hovered && ImGui::IsMouseClicked(0)) {
                 set_screen(HomeScreen::Progress);
             }
         }
@@ -3685,7 +3714,8 @@ void Steam_Overlay::render_main_window()
                         auto mit = meta_map.find(ach.name);
                         const bool meta_hidden = mit != meta_map.end() &&
                             mit->second.has_hidden && mit->second.hidden;
-                        const bool hidden = (ach.hidden || meta_hidden) && !achieved &&
+                        const bool hidden_ach = (ach.hidden || meta_hidden) && !achieved;
+                        const bool hidden = hidden_ach &&
                             !st.revealed_hidden.count(ach.name);
                         // description: metadata first, placeholder texts hidden
                         std::string desc = ach.description;
@@ -3784,10 +3814,15 @@ void Steam_Overlay::render_main_window()
                         }
                         ImGui::EndGroup();
                         const ImVec2 row_end = ImGui::GetCursorScreenPos();
-                        if (hidden && ImGui::IsMouseHoveringRect(
+                        if (hidden_ach && ImGui::IsMouseHoveringRect(
                                 row_start, ImVec2(row_start.x + X(740), row_end.y)) &&
                             ImGui::IsMouseClicked(0)) {
-                            st.revealed_hidden.insert(ach.name);
+                            // click toggles: reveal <-> re-hide
+                            if (st.revealed_hidden.count(ach.name)) {
+                                st.revealed_hidden.erase(ach.name);
+                            } else {
+                                st.revealed_hidden.insert(ach.name);
+                            }
                         }
                         ImGui::Separator();
                         ImGui::PopID();
