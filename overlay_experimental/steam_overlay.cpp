@@ -21,6 +21,7 @@
 #include <cmath>
 #include <filesystem>
 #include <cstring>
+#include <ctime>
 
 #ifdef __WINDOWS__
 #include <shellapi.h>
@@ -104,7 +105,10 @@ static inline bool ImGuiHelper_BeginListBox(const char* label, int items_count) 
 
 // ---- Popup settings framework (Phase 1) ----
 // User-adjustable achievement popup settings, persisted to
-// steam_settings/popup_settings.ini and edited from the Shift+Tab overlay.
+// popup_settings.ini in the shared (global) settings folder
+// (%APPDATA%\GSE Saves\settings\ on Windows) so they apply to every game,
+// and edited from the Shift+Tab overlay. Game-side copies in
+// steam_settings/ are ignored (migrated once, see below).
 // Defaults are taken from the existing overlay appearance config so that
 // behavior is unchanged until the user adjusts something here.
 namespace popup_cfg {
@@ -140,6 +144,7 @@ struct PopupSettings {
         {26.0f, 20.0f, 5.0f, 0.0f},
     };
     float orbital_hue = 220.0f; // hue of the orbital design's blue elements
+    float home_alpha = 0.85f; // Shift+Tab home UI background opacity (master settings)
 };
 constexpr float orbital_default_hue = 220.0f;
 
@@ -147,18 +152,6 @@ inline PopupSettings& get()
 {
     static PopupSettings s;
     return s;
-}
-
-inline bool& panel_visible()
-{
-    static bool visible = true;
-    return visible;
-}
-
-inline bool& font_window_visible()
-{
-    static bool visible = false;
-    return visible;
 }
 
 // Rotate the hue of an RGB color by delta_deg degrees (HSV space,
@@ -196,14 +189,79 @@ inline void hue_shift(int r, int g, int b, float delta_deg, int &out_r, int &out
     out_b = (int)((bb + m) * 255.0f + 0.5f);
 }
 
+// Shared (global) settings directory, set from the Steam_Overlay
+// constructor via Local_Storage::get_global_settings_path(). All custom
+// settings (popup_settings.ini, notification_sounds/, rumble_*.txt) live
+// here only; game-side steam_settings/ copies are ignored.
+inline std::string& shared_settings_dir()
+{
+    static std::string dir;
+    return dir;
+}
+
+inline void set_shared_settings_dir(const std::string &dir)
+{
+    if (!dir.empty()) shared_settings_dir() = dir;
+}
+
+inline std::string shared_dir()
+{
+    if (!shared_settings_dir().empty()) return shared_settings_dir();
+    // Fallback before the overlay constructor ran (or if the global path
+    // was empty): derive the same folder the global path normally points
+    // to. Only if that is impossible use the game settings folder.
+    std::string appdata = Local_Storage::get_user_appdata_path();
+    if (!appdata.empty() && appdata != " ") {
+        return appdata + Local_Storage::settings_storage_folder + PATH_SEPARATOR;
+    }
+    return Local_Storage::get_game_settings_path();
+}
+
+inline bool file_exists(const std::string &path)
+{
+    std::error_code ec;
+    return std::filesystem::is_regular_file(std::filesystem::u8path(path), ec);
+}
+
+// One-time migration: copy src to dst only if dst does not exist yet.
+inline void migrate_file_once(const std::string &dst, const std::string &src)
+{
+    if (dst == src || file_exists(dst) || !file_exists(src)) return;
+    std::error_code ec;
+    std::filesystem::path dst_path = std::filesystem::u8path(dst);
+    if (dst_path.has_parent_path()) {
+        std::filesystem::create_directories(dst_path.parent_path(), ec);
+    }
+    std::ifstream in(std::filesystem::u8path(src), std::ios::binary);
+    if (!in) return;
+    std::ofstream out(dst_path, std::ios::binary | std::ios::trunc);
+    if (!out) return;
+    out << in.rdbuf();
+}
+
+inline void migrate_custom_settings_once()
+{
+    static bool done = false;
+    if (done) return;
+    done = true;
+    const std::string shared = shared_dir();
+    const std::string game = Local_Storage::get_game_settings_path();
+    if (shared == game) return;
+    migrate_file_once(shared + "popup_settings.ini", game + "popup_settings.ini");
+    migrate_file_once(shared + "rumble_vibration_multiplier.txt", game + "rumble_vibration_multiplier.txt");
+    migrate_file_once(shared + "rumble_min_duration_ms.txt", game + "rumble_min_duration_ms.txt");
+    migrate_file_once(shared + "rumble_haptic_strength.txt", game + "rumble_haptic_strength.txt");
+    migrate_file_once(shared + "rumble_debug.txt", game + "rumble_debug.txt");
+}
+
 inline std::string settings_file_path()
 {
-    return Local_Storage::get_game_settings_path() + "popup_settings.ini";
+    return shared_dir() + "popup_settings.ini";
 }
 
 inline std::string sound_dir_path()
 {
-    return Local_Storage::get_game_settings_path() + "notification_sounds" + PATH_SEPARATOR;
+    return shared_dir() + "notification_sounds" + PATH_SEPARATOR;
 }
 
 inline std::string trim(const std::string &str)
@@ -239,6 +297,8 @@ inline void clamp_all(PopupSettings &s)
     }
     if (s.orbital_hue < 0.0f) s.orbital_hue = 0.0f;
     if (s.orbital_hue > 360.0f) s.orbital_hue = 360.0f;
+    if (s.home_alpha < 0.3f) s.home_alpha = 0.3f;
+    if (s.home_alpha > 1.0f) s.home_alpha = 1.0f;
 }
 
 // Load once. Defaults mirror the current config-driven behavior.
@@ -262,6 +322,7 @@ inline void ensure_loaded(Settings *settings)
         }
     }
 
+    migrate_custom_settings_once();
     std::ifstream in(settings_file_path());
     if (!in) return; // no file yet: keep defaults, file is created on first change
 
@@ -319,6 +380,9 @@ inline void ensure_loaded(Settings *settings)
             } else if (key == "orbital_hue") {
                 s.orbital_hue = std::stof(value);
                 from_file = true;
+            } else if (key == "home_alpha") {
+                s.home_alpha = std::stof(value);
+                from_file = true;
             } else if (key.rfind("font_", 0) == 0) {
                 static const char *design_names[] = { "hud", "orbital", "pop_light", "pop_dark", "ps4" };
                 for (int di = 0; di < 5; ++di) {
@@ -347,6 +411,10 @@ inline void ensure_loaded(Settings *settings)
 inline void save()
 {
     const PopupSettings &s = get();
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::u8path(shared_dir()), ec);
+    }
     std::ofstream out(settings_file_path(), std::ios::trunc);
     if (!out) return;
     static const char *pos_names[] = { "top_left", "top_right", "bot_left", "bot_right" };
@@ -369,9 +437,10 @@ inline void save()
         out << prefix << "bottom_offset=" << s.fonts[di].bottom_offset << "\n";
     }
     out << "orbital_hue=" << s.orbital_hue << "\n";
+    out << "home_alpha=" << s.home_alpha << "\n";
 }
 
-// List .wav file names (not paths) inside steam_settings/notification_sounds/
+// List .wav file names (not paths) inside the shared notification_sounds/ folder
 inline std::vector<std::string> scan_sounds()
 {
     std::vector<std::string> result;
@@ -672,6 +741,11 @@ Steam_Overlay::Steam_Overlay(Settings* settings, Local_Storage *local_storage, S
     playtime_counter(playtime_counter),
     stats(Steam_Overlay_Stats(settings))
 {
+    // Custom settings live in the shared (global) settings folder only.
+    if (local_storage) {
+        popup_cfg::set_shared_settings_dir(local_storage->get_global_settings_path());
+    }
+
     // don't even bother initializing the overlay
     if (settings->disable_overlay) return;
 
@@ -923,6 +997,8 @@ void Steam_Overlay::create_fonts()
     // glyphs for the popup settings panel / exit button / preview (Phase 1)
     font_builder.AddText("ポップアップ設定表示位置左上右左下右通知サウンドデフォルト（今までの音）なし無音試聴一覧を更新音量表示時間秒透明度不透明大きさプレビュー：トロフィー名を獲得しました！は自動で保存されますゲームを終了するデザインオービタル・リングスマホ通知風ライトダークアニメーションスライドフェード拡大一段目の縦位置背景の透過率");
     font_builder.AddText("フォント設定上段下段の文字サイズ上下位置リセットオービタル色相をデザインごとに保存されます現在");
+    // glyphs for the Shift+Tab home UI (2026-12-25 redesign)
+    font_builder.AddText("トロフィー達成率獲得ゴールドシルバーブロンズあと少しで取れるコントローラー振動マスターその他戻る実績一覧進捗順プレイ時間セッション累計閉じる基本現在のデザインごとに保存されます強さ最小持続時間触覚の変更は再起動なしで反映されます共通フォルダウィンドウの透過度言語表示非常時メーター通知履歴ユーザー情報フレンドスクリーンショット全体設定テストコピー年月日月火水木金土残り未獲得隠し実績を表示全体の不透明度Escキー・マウスの戻るボタンで戻ります設定ファイルは共通フォルダ（GSE Saves/settings）に保存されます音声ファイルは共通フォルダのnotification_soundsに入れてください振動設定は共通フォルダのrumble_*.txtに保存されます—‹›　えせどみん切暗替済軌道");
     for (const auto &sound_name : popup_cfg::scan_sounds()) {
         font_builder.AddText(sound_name.c_str());
     }
@@ -1818,6 +1894,14 @@ void Steam_Overlay::build_notifications(float width, float height)
 
         std::string wnd_name = "NotiPopupShow" + std::to_string(it->id);
 
+        // Keep achievement popups (incl. the settings preview) in front of
+        // the Shift+Tab home UI. Only while the overlay is open, so focus
+        // is never stolen from the game during normal play. The home UI
+        // window itself uses NoBringToFrontOnFocus.
+        if (show_overlay && is_achievement) {
+            ImGui::SetNextWindowFocus();
+        }
+
         set_next_notification_pos({width, height}, elapsed_notif, noti_duration, *it, coords);
         if (is_achievement) {
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
@@ -2418,797 +2502,731 @@ bool Steam_Overlay::try_load_ach_icon(Overlay_Achievement &ach, bool achieved, b
 }
 
 // Try to make this function as short as possible or it might affect game's fps.
-void Steam_Overlay::overlay_render_proc()
-{
-    std::lock_guard lock(overlay_mutex);
-
-    if (!Ready()) return;
-
-    // Process achievement queue to show scheduled notifications
-    process_achievement_queue();
-
-    // -- Screenshot hotkey detection --
-    if (_renderer && settings->enable_screenshot && !screenshot_keys.empty()) {
-#ifdef __WINDOWS__
-        // Only respond when the game window is focused
-        bool screenshot_focused = true;
-        {
-            HWND fg = GetForegroundWindow();
-            if (fg) {
-                DWORD fg_pid = 0;
-                GetWindowThreadProcessId(fg, &fg_pid);
-                if (fg_pid != GetCurrentProcessId())
-                    screenshot_focused = false;
-            }
-        }
-
-        if (screenshot_focused) {
-            // Map ToggleKey to Windows VK codes and check state
-            auto toggleKeyToVK = [](InGameOverlay::ToggleKey key) -> int {
-                switch (key) {
-                    case InGameOverlay::ToggleKey::SHIFT: return VK_SHIFT;
-                    case InGameOverlay::ToggleKey::CTRL:  return VK_CONTROL;
-                    case InGameOverlay::ToggleKey::ALT:   return VK_MENU;
-                    case InGameOverlay::ToggleKey::TAB:   return VK_TAB;
-                    case InGameOverlay::ToggleKey::F1:    return VK_F1;
-                    case InGameOverlay::ToggleKey::F2:    return VK_F2;
-                    case InGameOverlay::ToggleKey::F3:    return VK_F3;
-                    case InGameOverlay::ToggleKey::F4:    return VK_F4;
-                    case InGameOverlay::ToggleKey::F5:    return VK_F5;
-                    case InGameOverlay::ToggleKey::F6:    return VK_F6;
-                    case InGameOverlay::ToggleKey::F7:    return VK_F7;
-                    case InGameOverlay::ToggleKey::F8:    return VK_F8;
-                    case InGameOverlay::ToggleKey::F9:    return VK_F9;
-                    case InGameOverlay::ToggleKey::F10:   return VK_F10;
-                    case InGameOverlay::ToggleKey::F11:   return VK_F11;
-                    case InGameOverlay::ToggleKey::F12:   return VK_F12;
-                    default: return 0;
-                }
-            };
-
-            bool all_pressed = true;
-            for (auto k : screenshot_keys) {
-                int vk = toggleKeyToVK(k);
-                if (!vk || !(GetAsyncKeyState(vk) & 0x8000)) {
-                    all_pressed = false;
-                    break;
-                }
-            }
-
-            // Rising edge detection + cooldown (1 second).
-            // `prev_initialized` ensures we don't fire a false trigger on the first call when the
-            // user happens to be holding the hotkey when the overlay is first loaded.
-            static bool prev_screenshot_keys = false;
-            static bool prev_initialized = false;
-            static std::chrono::steady_clock::time_point last_screenshot_time_local{};
-            auto now_local = std::chrono::steady_clock::now();
-            bool rising_edge = false;
-            if (prev_initialized) {
-                rising_edge = all_pressed && !prev_screenshot_keys;
-            }
-            prev_screenshot_keys = all_pressed;
-            prev_initialized = true;
-
-            if (rising_edge && (now_local - last_screenshot_time_local) > std::chrono::seconds(1)) {
-                last_screenshot_time_local = now_local;
-                PRINT_DEBUG("Screenshot hotkey triggered");
-                _renderer->TakeScreenshot(InGameOverlay::ScreenshotType_t::BeforeOverlay);
-            }
-        }
-#else
-        // Non-Windows: use ToggleKey to ImGui mapping
-        auto toggleKeyToImGui = [](InGameOverlay::ToggleKey key) -> ImGuiKey {
-            switch (key) {
-                case InGameOverlay::ToggleKey::SHIFT: return ImGuiKey_LeftShift;
-                case InGameOverlay::ToggleKey::CTRL:  return ImGuiKey_LeftCtrl;
-                case InGameOverlay::ToggleKey::ALT:   return ImGuiKey_LeftAlt;
-                case InGameOverlay::ToggleKey::TAB:   return ImGuiKey_Tab;
-                case InGameOverlay::ToggleKey::F1:    return ImGuiKey_F1;
-                case InGameOverlay::ToggleKey::F2:    return ImGuiKey_F2;
-                case InGameOverlay::ToggleKey::F3:    return ImGuiKey_F3;
-                case InGameOverlay::ToggleKey::F4:    return ImGuiKey_F4;
-                case InGameOverlay::ToggleKey::F5:    return ImGuiKey_F5;
-                case InGameOverlay::ToggleKey::F6:    return ImGuiKey_F6;
-                case InGameOverlay::ToggleKey::F7:    return ImGuiKey_F7;
-                case InGameOverlay::ToggleKey::F8:    return ImGuiKey_F8;
-                case InGameOverlay::ToggleKey::F9:    return ImGuiKey_F9;
-                case InGameOverlay::ToggleKey::F10:   return ImGuiKey_F10;
-                case InGameOverlay::ToggleKey::F11:   return ImGuiKey_F11;
-                case InGameOverlay::ToggleKey::F12:   return ImGuiKey_F12;
-                default: return ImGuiKey_None;
-            }
-        };
-
-        bool all_pressed = true;
-        for (auto k : screenshot_keys) {
-            ImGuiKey ik = toggleKeyToImGui(k);
-            if (ik == ImGuiKey_None || !ImGui::IsKeyDown(ik)) {
-                all_pressed = false;
-                break;
-            }
-        }
-
-        // Rising edge detection + cooldown (1 second). Skip the first frame so we don't
-        // trigger a false-positive if the user is already holding the hotkey.
-        static bool prev_screenshot_keys = false;
-        static bool prev_initialized = false;
-        static std::chrono::steady_clock::time_point last_screenshot_time_local{};
-        auto now_local = std::chrono::steady_clock::now();
-        bool rising_edge = false;
-        if (prev_initialized) {
-            rising_edge = all_pressed && !prev_screenshot_keys;
-        }
-        prev_screenshot_keys = all_pressed;
-        prev_initialized = true;
-
-        if (rising_edge && (now_local - last_screenshot_time_local) > std::chrono::seconds(1)) {
-            last_screenshot_time_local = now_local;
-            PRINT_DEBUG("Screenshot hotkey triggered");
-            _renderer->TakeScreenshot(InGameOverlay::ScreenshotType_t::BeforeOverlay);
-        }
-#endif
-    }
-
-    // Process any captured screenshots and save them to disk
-    process_captured_screenshots();
-
-    if (show_overlay) {
-        render_main_window();
-        render_gallery_window();
-    }
-
-    // Pinned screenshot (always rendered when active, click-through when overlay closed)
-    render_pinned_screenshot();
-
-    if (notifications.size()) {
-        ImGuiIO &io = ImGui::GetIO();
-        build_notifications(io.DisplaySize.x, io.DisplaySize.y);
-    }
-
-    if (stats.show_any_stats()) {
-        stats.render_stats(current_language);
-    }
-
-    load_next_ach_icon();
-}
-
-uint32 Steam_Overlay::apply_global_style_color()
-{
-    uint32 style_color_stack = 0;
-    if ((settings->overlay_appearance.background_r >= 0) &&
-        (settings->overlay_appearance.background_g >= 0) &&
-        (settings->overlay_appearance.background_b >= 0) &&
-        (settings->overlay_appearance.background_a >= 0)) {
-        ImVec4 colorSet = ImVec4(
-            settings->overlay_appearance.background_r,
-            settings->overlay_appearance.background_g,
-            settings->overlay_appearance.background_b,
-            settings->overlay_appearance.background_a
-        );
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, colorSet);
-        style_color_stack += 1;
-    }
-
-    if ((settings->overlay_appearance.element_r >= 0) &&
-        (settings->overlay_appearance.element_g >= 0) &&
-        (settings->overlay_appearance.element_b >= 0) &&
-        (settings->overlay_appearance.element_a >= 0)) {
-        ImVec4 colorSet = ImVec4(
-            settings->overlay_appearance.element_r,
-            settings->overlay_appearance.element_g,
-            settings->overlay_appearance.element_b,
-            settings->overlay_appearance.element_a
-        );
-        ImGui::PushStyleColor(ImGuiCol_TitleBgActive, colorSet);
-        ImGui::PushStyleColor(ImGuiCol_Button, colorSet);
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, colorSet);
-        ImGui::PushStyleColor(ImGuiCol_ResizeGrip, colorSet);
-        style_color_stack += 4;
-    }
-
-    if ((settings->overlay_appearance.element_hovered_r >= 0) &&
-        (settings->overlay_appearance.element_hovered_g >= 0) &&
-        (settings->overlay_appearance.element_hovered_b >= 0) &&
-        (settings->overlay_appearance.element_hovered_a >= 0)) {
-        ImVec4 colorSet = ImVec4(
-            settings->overlay_appearance.element_hovered_r,
-            settings->overlay_appearance.element_hovered_g,
-            settings->overlay_appearance.element_hovered_b,
-            settings->overlay_appearance.element_hovered_a
-        );
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colorSet);
-        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, colorSet);
-        ImGui::PushStyleColor(ImGuiCol_ResizeGripHovered, colorSet);
-        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, colorSet);
-        style_color_stack += 4;
-    }
-
-    if ((settings->overlay_appearance.element_active_r >= 0) &&
-        (settings->overlay_appearance.element_active_g >= 0) &&
-        (settings->overlay_appearance.element_active_b >= 0) &&
-        (settings->overlay_appearance.element_active_a >= 0)) {
-        ImVec4 colorSet = ImVec4(
-            settings->overlay_appearance.element_active_r,
-            settings->overlay_appearance.element_active_g,
-            settings->overlay_appearance.element_active_b,
-            settings->overlay_appearance.element_active_a
-        );
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, colorSet);
-        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, colorSet);
-        ImGui::PushStyleColor(ImGuiCol_ResizeGripActive, colorSet);
-        ImGui::PushStyleColor(ImGuiCol_Header, colorSet);
-        ImGui::PushStyleColor(ImGuiCol_HeaderActive, colorSet);
-        style_color_stack += 5;
-    }
-
-    return style_color_stack;
-}
-
-// Try to make this function as short as possible or it might affect game's fps.
+//
+// Shift+Tab home UI (2026-12-25 redesign, replaces the old main window,
+// achievement window, popup settings panel and font window):
+//  - full-screen translucent layout, 1768x992 design coordinates scaled
+//    to the display size; the game stays faintly visible behind it
+//  - header: game title, date + time
+//  - left: trophy aggregate card + progress card (wheel-scrollable)
+//  - right: menu tiles + playtime + exit button; clicking a card/tile
+//    switches the right pane to a detail screen with a short fade
+//  - back: Esc key, mouse back button (XButton1), or the 戻る affordance
+//  - legacy windows (user info, friends, notification history, global
+//    settings, URL, warning) are still available from その他
+// No per-frame disk access: achievement aggregate/progress are cached and
+// recomputed at most once per second while the overlay is open.
 void Steam_Overlay::render_main_window()
 {
-    char tmp[TRANSLATION_BUFFER_SIZE]{};
-    snprintf(tmp, sizeof(tmp), translationRenderer[current_language], (_renderer == nullptr ? "Unknown" : _renderer->GetLibraryName()));
-    std::string windowTitle{};
-    // Note: don't translate this, project and author names are nouns, they must be kept intact for proper referral
-    // think of it as translating "Protobuf - Google"
-    windowTitle.append("Ingame Overlay project - Nemirtingas (").append(tmp).append(")");
-
-    bool show = true;
-
     ImGuiIO &io = ImGui::GetIO();
+    const float W = io.DisplaySize.x;
+    const float H = io.DisplaySize.y;
+    if (W <= 0.0f || H <= 0.0f) return;
+    const float sx = W / 1768.0f;
+    const float sy = H / 992.0f;
+    auto X = [&](float v) { return v * sx; };
+    auto Y = [&](float v) { return v * sy; };
+
+    popup_cfg::ensure_loaded(settings);
+    popup_cfg::PopupSettings &pcfg = popup_cfg::get();
+
+    enum class HomeScreen { Home, AchList, Progress, Popup, Rumble, Master, Other };
+    struct HomeState {
+        HomeScreen screen = HomeScreen::Home;
+        long long fade_start_ms = 0;
+        int popup_tab = 0; // 0=基本 1=フォント
+        bool initialized = false;
+        bool prev_esc = false;
+        bool prev_x1 = false;
+        long long last_render_ms = 0;
+        // achievement cache
+        long long cache_ms = -100000;
+        int total = 0;
+        int unlocked = 0;
+        int grade_total[4] = {0, 0, 0, 0};    // bronze, silver, gold, platinum
+        int grade_unlocked[4] = {0, 0, 0, 0};
+        std::vector<size_t> progress_idx{};
+        std::vector<size_t> ach_idx{};
+        std::unordered_map<std::string, int> grades{};
+        bool grades_loaded = false;
+        // rumble settings (loaded when the screen is opened)
+        bool rumble_loaded = false;
+        int rumble_multiplier = 100;
+        int rumble_min_duration = 250;
+        int rumble_haptic = 60;
+        // clock cache (formatted once per second)
+        long long clock_sec = -1;
+        std::string clock_time{};
+        std::string clock_date{};
+        // game title cache
+        bool title_loaded = false;
+        std::string game_title{};
+        bool show_friends_window = false;
+    };
+    static HomeState st;
+    auto now_ms = []() {
+        return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    if (!st.initialized) {
+        st.initialized = true;
+        st.last_render_ms = now_ms();
+        if (show_achievements) st.screen = HomeScreen::AchList;
+        show_achievements = false; // replaced by the home UI list
+    }
+    auto set_screen = [&](HomeScreen next) {
+        if (st.screen != next) {
+            st.screen = next;
+            st.fade_start_ms = now_ms();
+            if (next == HomeScreen::Rumble) st.rumble_loaded = false;
+        }
+    };
+
+    // --- back navigation: Esc / mouse back button (XButton1) ---
+    {
+        bool esc_down = ImGui::IsKeyDown(ImGuiKey_Escape);
+        bool x1_down = io.MouseDown[3]; // ImGuiMouseButton_COUNT == 5, index 3 = X1
+#ifdef __WINDOWS__
+        // The renderer backend may not feed X buttons / Esc to ImGui, so
+        // also poll the OS while the overlay is open (input is obscured
+        // from the game in this state).
+        esc_down = esc_down || (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+        x1_down = x1_down || (GetAsyncKeyState(VK_XBUTTON1) & 0x8000) != 0;
+#endif
+        // Reopening the overlay: start from the home screen and ignore
+        // keys/buttons that were already held down when it opened.
+        const long long render_now = now_ms();
+        const bool reopened = (render_now - st.last_render_ms > 500);
+        st.last_render_ms = render_now;
+        if (reopened) {
+            st.screen = HomeScreen::Home;
+            st.fade_start_ms = render_now;
+            st.prev_esc = esc_down;
+            st.prev_x1 = x1_down;
+        }
+        const bool esc_pressed = esc_down && !st.prev_esc;
+        const bool x1_pressed = x1_down && !st.prev_x1;
+        st.prev_esc = esc_down;
+        st.prev_x1 = x1_down;
+        if ((esc_pressed && !io.WantTextInput) || x1_pressed) {
+            if (show_settings || show_user_info || show_notification_history ||
+                st.show_friends_window || show_screenshots_window) {
+                show_settings = false;
+                show_user_info = false;
+                show_notification_history = false;
+                st.show_friends_window = false;
+                show_screenshots_window = false;
+            } else if (st.screen != HomeScreen::Home) {
+                set_screen(HomeScreen::Home);
+            } else {
+                ShowOverlay(false);
+                return;
+            }
+        }
+    }
+
+    // --- achievement aggregate / progress cache (<= 1 recompute/sec) ---
+    {
+        const long long now = now_ms();
+        if (now - st.cache_ms >= 1000) {
+            st.cache_ms = now;
+            if (!st.grades_loaded) {
+                st.grades_loaded = true;
+                std::ifstream gf(Local_Storage::get_game_settings_path() + "trophy_grades.json");
+                if (gf) {
+                    std::string text((std::istreambuf_iterator<char>(gf)), std::istreambuf_iterator<char>());
+                    for (const auto &ach : achievements) {
+                        if (ach.name.empty()) continue;
+                        auto pos = text.find("\"" + ach.name + "\"");
+                        if (pos == std::string::npos) continue;
+                        auto gpos = text.find("\"grade\"", pos);
+                        if (gpos == std::string::npos) continue;
+                        std::string sub = text.substr(gpos, 40);
+                        if (sub.find("platinum") != std::string::npos) st.grades[ach.name] = 3;
+                        else if (sub.find("gold") != std::string::npos) st.grades[ach.name] = 2;
+                        else if (sub.find("silver") != std::string::npos) st.grades[ach.name] = 1;
+                        else st.grades[ach.name] = 0;
+                    }
+                }
+            }
+            st.total = (int)achievements.size();
+            st.unlocked = 0;
+            for (int g = 0; g < 4; ++g) st.grade_total[g] = st.grade_unlocked[g] = 0;
+            st.progress_idx.clear();
+            std::vector<size_t> unlocked_idx, locked_idx;
+            for (size_t i = 0; i < achievements.size(); ++i) {
+                const auto &ach = achievements[i];
+                auto git = st.grades.find(ach.name);
+                const int grade = (git != st.grades.end()) ? git->second : 0; // default bronze
+                st.grade_total[grade]++;
+                if (ach.achieved) {
+                    st.unlocked++;
+                    st.grade_unlocked[grade]++;
+                    unlocked_idx.push_back(i);
+                } else {
+                    locked_idx.push_back(i);
+                    if (ach.max_progress > 0) st.progress_idx.push_back(i);
+                }
+            }
+            std::sort(st.progress_idx.begin(), st.progress_idx.end(),
+                [this](size_t a, size_t b) {
+                    float ra = (float)achievements[a].progress / (float)achievements[a].max_progress;
+                    float rb = (float)achievements[b].progress / (float)achievements[b].max_progress;
+                    if (ra != rb) return ra > rb;
+                    return achievements[a].title < achievements[b].title;
+                });
+            std::sort(unlocked_idx.begin(), unlocked_idx.end(),
+                [this](size_t a, size_t b) {
+                    return achievements[a].unlock_time > achievements[b].unlock_time;
+                });
+            std::sort(locked_idx.begin(), locked_idx.end(),
+                [this](size_t a, size_t b) {
+                    const auto &aa = achievements[a];
+                    const auto &bb = achievements[b];
+                    float ra = aa.max_progress ? (float)aa.progress / (float)aa.max_progress : -1.0f;
+                    float rb = bb.max_progress ? (float)bb.progress / (float)bb.max_progress : -1.0f;
+                    if (ra != rb) return ra > rb;
+                    return aa.unlock_percentage > bb.unlock_percentage;
+                });
+            st.ach_idx.clear();
+            st.ach_idx.insert(st.ach_idx.end(), unlocked_idx.begin(), unlocked_idx.end());
+            st.ach_idx.insert(st.ach_idx.end(), locked_idx.begin(), locked_idx.end());
+        }
+    }
+
+    // --- clock (formatted once per second) ---
+    {
+        const time_t now_sec = std::time(nullptr);
+        if ((long long)now_sec != st.clock_sec) {
+            st.clock_sec = (long long)now_sec;
+            struct tm local_tm{};
+#ifdef _MSC_VER
+            localtime_s(&local_tm, &now_sec);
+#else
+            localtime_r(&now_sec, &local_tm);
+#endif
+            char buf[64]{};
+            std::strftime(buf, sizeof(buf), "%H:%M", &local_tm);
+            st.clock_time = buf;
+            static const char *weekdays[] = {"日", "月", "火", "水", "木", "金", "土"};
+            snprintf(buf, sizeof(buf), "%d年%d月%d日（%s）",
+                local_tm.tm_year + 1900, local_tm.tm_mon + 1, local_tm.tm_mday,
+                weekdays[(local_tm.tm_wday >= 0 && local_tm.tm_wday <= 6) ? local_tm.tm_wday : 0]);
+            st.clock_date = buf;
+        }
+    }
+
+    // --- game title (cached) ---
+    if (!st.title_loaded) {
+        st.title_loaded = true;
+        char name_buf[256]{};
+        auto *applist = get_steam_client()->steam_applist;
+        if (applist && applist->GetAppName(settings->get_local_game_id().AppID(), name_buf, sizeof(name_buf)) > 0 && name_buf[0]) {
+            st.game_title = name_buf;
+        } else {
+            // GetAppName is a stub in this fork; fall back to the exe name.
+            std::string exe_path = get_full_exe_path();
+            size_t slash = exe_path.find_last_of("/\\");
+            std::string exe_name = (slash == std::string::npos) ? exe_path : exe_path.substr(slash + 1);
+            size_t dot = exe_name.rfind('.');
+            if (dot != std::string::npos && dot > 0) exe_name = exe_name.substr(0, dot);
+            st.game_title = exe_name.empty() ? "Goldberg Overlay" : exe_name;
+        }
+    }
+
+    const float fade = [&]() {
+        float t = (float)(now_ms() - st.fade_start_ms) / 180.0f;
+        if (t < 0.0f) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+        return t * t * (3.0f - 2.0f * t); // smoothstep
+    }();
+
+    // colors (alpha scaled by the master transparency setting / fade)
+    const float bg_a = pcfg.home_alpha;
+    auto COL = [](int r, int g, int b, int a) { return IM_COL32(r, g, b, a); };
+    auto dim_col = COL(5, 12, 34, (int)(235.0f * bg_a));
+    auto card_col = [&](float fade_a) {
+        return COL(26, 46, 92, (int)((120.0f + 110.0f * bg_a) * fade_a));
+    };
+    auto edge_col = [&](float fade_a) { return COL(255, 255, 255, (int)(64.0f * fade_a)); };
+    auto text_col = [&](float fade_a) { return COL(245, 248, 255, (int)(255.0f * fade_a)); };
+    auto sub_col = [&](float fade_a) { return COL(175, 195, 230, (int)(255.0f * fade_a)); };
+    auto accent_col = [&](float fade_a) { return COL(90, 180, 255, (int)(255.0f * fade_a)); };
 
     ImGui::PushFont(font_default);
-    uint32 style_color_stack = apply_global_style_color();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(X(8.0f), Y(8.0f)));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 1.0f, 1.0f, 0.10f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.35f, 0.60f, 1.0f, 0.45f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.27f, 0.55f, 0.94f, 0.75f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(1.0f, 1.0f, 1.0f, 0.14f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.22f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(1.0f, 1.0f, 1.0f, 0.30f));
+    ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(0.55f, 0.78f, 1.0f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(0.55f, 0.78f, 1.0f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.96f, 0.97f, 1.0f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(1.0f, 1.0f, 1.0f, 0.35f));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.55f));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, ImVec4(1.0f, 1.0f, 1.0f, 0.75f));
+    ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.27f, 0.55f, 0.94f, 0.55f));
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.35f, 0.60f, 1.0f, 0.45f));
+    ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.27f, 0.55f, 0.94f, 0.75f));
+    ImGui::PushStyleColor(ImGuiCol_Separator, ImVec4(1.0f, 1.0f, 1.0f, 0.25f));
 
-    ImGui::SetNextWindowPos({ 0, 0 });
-    ImGui::SetNextWindowSize({ io.DisplaySize.x, io.DisplaySize.y });
-    if (ImGui::Begin(windowTitle.c_str(), &show,
-            ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
-            ImGuiWindowFlags_NoBringToFrontOnFocus)) {
-        if (show_user_info) {
-            ImGui::LabelText("##playinglabel", translationUserPlaying[current_language],
-                settings->get_local_name(),
-                settings->get_local_steam_id().ConvertToUint64(),
-                settings->get_local_game_id().AppID());
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(W, H), ImGuiCond_Always);
+    bool home_open = true;
+    const bool home_visible = ImGui::Begin("##home_ui", &home_open,
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar |
+        ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground |
+        ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoSavedSettings |
+        ImGuiWindowFlags_NoFocusOnAppearing);
+    if (home_visible) {
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(ImVec2(0, 0), ImVec2(W, H), dim_col);
 
-            if (settings->record_playtime && playtime_counter && settings->overlay_appearance.show_playtime_in_user_info) {
-                uint64_t session_sec = playtime_counter->session_seconds();
-                unsigned ss = static_cast<unsigned>(session_sec % 60);
-                unsigned mm = static_cast<unsigned>((session_sec / 60) % 60);
-                unsigned hh = static_cast<unsigned>(session_sec / 3600);
-
-                uint64_t total_sec = playtime_counter->seconds();
-                unsigned total_h = static_cast<unsigned>(total_sec / 3600);
-                unsigned total_m = static_cast<unsigned>((total_sec % 3600) / 60);
-
-                char total_buf[32]{};
-                char session_buf[32]{};
-                snprintf(total_buf, sizeof(total_buf), translationTotalTime[current_language], total_h, total_m);
-                snprintf(session_buf, sizeof(session_buf), "%02u:%02u:%02u", hh, mm, ss);
-
-                ImGui::LabelText("##playtime", translationTotalTimeText[current_language], total_buf, session_buf);
+        auto draw_text = [&](float x, float y, float size, ImU32 col, const std::string &text, int align = 0) {
+            // align: 0=left 1=center 2=right (x is the anchor)
+            const float px = size * sx;
+            ImVec2 ts = font_default->CalcTextSizeA(px, 100000.0f, 0.0f, text.c_str());
+            float tx = X(x);
+            if (align == 1) tx -= ts.x * 0.5f;
+            if (align == 2) tx -= ts.x;
+            dl->AddText(font_default, px, ImVec2(tx, Y(y)), col, text.c_str());
+        };
+        auto draw_card = [&](float x, float y, float w, float h, float fade_a, bool selected, bool hovered) {
+            ImVec2 p0(X(x), Y(y)), p1(X(x + w), Y(y + h));
+            ImU32 fill = card_col(fade_a);
+            if (selected) fill = COL(52, 96, 180, (int)((150.0f + 90.0f * bg_a) * fade_a));
+            else if (hovered) fill = COL(40, 70, 132, (int)((140.0f + 90.0f * bg_a) * fade_a));
+            dl->AddRectFilled(p0, p1, fill, 22.0f * sx);
+            dl->AddRect(p0, p1, selected ? COL(140, 200, 255, (int)(210.0f * fade_a)) : edge_col(fade_a),
+                        22.0f * sx, 0, 1.0f);
+        };
+        auto mouse_in = [&](float x, float y, float w, float h) {
+            return io.MousePos.x >= X(x) && io.MousePos.x < X(x + w) &&
+                   io.MousePos.y >= Y(y) && io.MousePos.y < Y(y + h);
+        };
+        auto draw_cup = [&](float cx, float cy, float s, ImU32 col) {
+            auto Q = [&](float dx, float dy) { return ImVec2(X(cx + dx * s), Y(cy + dy * s)); };
+            dl->AddQuadFilled(Q(-16, -24), Q(16, -24), Q(11, 2), Q(-11, 2), col);
+            dl->PathArcTo(Q(-17, -13), 9.0f * sx * s, 1.57f, 4.71f, 24);
+            dl->PathStroke(col, 0, 3.0f * sx * s);
+            dl->PathArcTo(Q(17, -13), 9.0f * sx * s, -1.57f, 1.57f, 24);
+            dl->PathStroke(col, 0, 3.0f * sx * s);
+            dl->AddRectFilled(Q(-3, 2), Q(3, 14), col);
+            dl->AddRectFilled(Q(-13, 14), Q(13, 19), col);
+        };
+        auto grade_color = [&](int grade, float fade_a) {
+            switch (grade) {
+                case 3: return COL(170, 220, 255, (int)(255.0f * fade_a));
+                case 2: return COL(255, 196, 64, (int)(255.0f * fade_a));
+                case 1: return COL(205, 215, 228, (int)(255.0f * fade_a));
+                default: return COL(205, 127, 72, (int)(255.0f * fade_a));
             }
-        }
-
-        ImGui::Spacing();
-
-        if (settings->overlay_show_button_user_info) {
-            ImGui::SameLine();
-            // user clicked on "toggle user info"
-            if (ImGui::Button(translationToggleUserInfo[current_language])) {
-                show_user_info = !show_user_info;
-            }
-        }
-
-        if (settings->overlay_show_button_achievements) {
-            ImGui::SameLine();
-            // user clicked on "show achievements"
-            if (ImGui::Button(translationShowAchievements[current_language])) {
-                show_achievements = !show_achievements;
-            }
-        }
-
-        if (settings->overlay_show_button_test_achievement) {
-            ImGui::SameLine();
-            // user clicked on "test achievement"
-            if (ImGui::Button(translationTestAchievement[current_language])) {
-                show_test_achievement();
-            }
-        }
-
-        if (settings->overlay_show_button_copy_id) {
-            ImGui::SameLine();
-            // user clicked on "copy id" on themselves
-            if (ImGui::Button(translationCopyId[current_language])) {
-                auto friend_id_str = std::to_string(settings->get_local_steam_id().ConvertToUint64());
-                ImGui::SetClipboardText(friend_id_str.c_str());
-            }
-        }
-
-        if (settings->overlay_show_button_screenshots) {
-            ImGui::SameLine();
-            // user clicked on "Screenshots"
-            if (ImGui::Button(translationScreenshots[current_language])) {
-                show_screenshots_window = !show_screenshots_window;
-            }
-		}
-
-        if (settings->overlay_show_button_history) {
-            ImGui::SameLine();
-            // user clicked on "notification history"
-            if (ImGui::Button(translationHistory[current_language])) {
-                show_notification_history = !show_notification_history;
-            }
-        }
-
-        if (settings->overlay_show_button_settings) {
-            ImGui::SameLine();
-            // user clicked on "settings"
-            if (ImGui::Button(translationSettings[current_language])) {
-                show_settings = !show_settings;
-            }
-        }
-
-        ImGui::SameLine();
-        if (ImGui::Button("ポップアップ設定##popup_panel_toggle")) {
-            popup_cfg::panel_visible() = !popup_cfg::panel_visible();
-        }
-        
-        ImGui::Spacing();
-        ImGui::Spacing();
-        // user clicked on "FPS"
-        if (settings->overlay_show_checkbox_fps) {
-            ImGui::SameLine();
-            if (ImGui::Checkbox(translationFpsCheckbox[current_language], &stats.show_fps)) {
-                allow_renderer_frame_processing(stats.show_fps);
-            }
-        }
-        
-        // user clicked on "Frametime"
-        ImGui::SameLine();
-        if (settings->overlay_show_checkbox_frametime) {
-            if (ImGui::Checkbox(translationFrametimeCheckbox[current_language], &stats.show_frametime)) {
-                allow_renderer_frame_processing(stats.show_frametime);
-            }
-        }
-        
-        // user clicked on "Playtime"
-        ImGui::SameLine();
-        if (settings->overlay_show_checkbox_playtime) {
-            if (ImGui::Checkbox(translationPlaytimeCheckbox[current_language], &stats.show_playtime)) {
-                allow_renderer_frame_processing(stats.show_playtime);
-            }
-        }
-        
-        ImGui::Spacing();
-        ImGui::Spacing();
-
-        // --- Notification history panel ---
-        if (show_notification_history) {
-            if (ImGui::Button(translationClearAll[current_language])) {
-                notification_history.clear();
-                notification_history_cache.clear();
-                notification_history_cache_dirty = false;
-            }
-            ImGui::Separator();
-            if (notification_history.empty()) {
-                ImGui::TextDisabled(translationNoNotification[current_language]);
-            } else {
-                ImGui::BeginChild("##history_scroll", ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * 10), true);
-
-                // Rebuild cache only when history actually changes
-                if (notification_history_cache_dirty) {
-                    notification_history_cache.clear();
-                    notification_history_cache.reserve(notification_history.size());
-
-                    for (auto it = notification_history.rbegin(); it != notification_history.rend(); ++it) {
-                        // Format timestamp HH:MM:SS in local timezone
-                        const time_t total_sec = std::chrono::duration_cast<std::chrono::seconds>(it->timestamp).count();
-                        struct tm local_tm_buf{};
-#ifdef _MSC_VER
-                        localtime_s(&local_tm_buf, &total_sec);
-#else
-                        localtime_r(&total_sec, &local_tm_buf);
-#endif
-                        const auto hr = local_tm_buf.tm_hour;
-                        const auto min = local_tm_buf.tm_min;
-                        const auto sec = local_tm_buf.tm_sec;
-
-                        // Type label
-                        const char *type_label = "?";
-                        switch ((notification_type)it->type) {
-                            case notification_type::message: type_label = translationHistoryChat[current_language]; break;
-                            case notification_type::invite: type_label = translationHistoryInvite[current_language]; break;
-                            case notification_type::achievement: type_label = translationHistoryAchievement[current_language]; break;
-                            case notification_type::achievement_progress: type_label = translationHistoryProgress[current_language]; break;
-                            case notification_type::auto_accept_invite: type_label = translationHistoryAutoInvite[current_language]; break;
-                            case notification_type::screenshot: type_label = translationHistoryScreenshot[current_language]; break;
-                        }
-
-                        // For achievements the message contains "title\ndescription"
-                        // Replace newline with inline separator for compact display
-                        std::string display_msg = it->message;
-                        if (it->type == static_cast<uint8>(notification_type::achievement) ||
-                            it->type == static_cast<uint8>(notification_type::achievement_progress)) {
-                            size_t pos = display_msg.find('\n');
-                            if (pos != std::string::npos) {
-                                display_msg.replace(pos, 1, " — ");
-                            }
-                        }
-
-                        std::string line = (std::ostringstream{}
-                            << "[" << std::setw(2) << std::setfill('0') << hr << ":"
-                            << std::setw(2) << std::setfill('0') << min << ":"
-                            << std::setw(2) << std::setfill('0') << sec << "] "
-                            << type_label << "  "
-                            << display_msg).str();
-
-                        notification_history_cache.push_back(std::move(line));
-                    }
-                    notification_history_cache_dirty = false;
+        };
+        auto ach_grade = [&](const Overlay_Achievement &ach) {
+            auto it = st.grades.find(ach.name);
+            return (it != st.grades.end()) ? it->second : 0;
+        };
+        // segmented control; returns true when the selection changed
+        auto segmented = [&](const char *id, float x, float y, float w, float h,
+                             const char *const *labels, int count, int &sel) {
+            bool changed = false;
+            const float gap = 6.0f;
+            const float bw = (w - gap * (count - 1)) / count;
+            ImGui::PushID(id);
+            ImGui::PushFont(NULL, 19.0f * sx);
+            for (int i = 0; i < count; ++i) {
+                ImGui::SetCursorPos(ImVec2(X(x + i * (bw + gap)), Y(y)));
+                const bool selected = (sel == i);
+                if (selected) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.27f, 0.55f, 0.94f, 0.85f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.35f, 0.62f, 1.0f, 0.90f));
                 }
-
-                // Render from cache
-                for (const auto &line : notification_history_cache) {
-                    ImGui::TextWrapped("%s", line.c_str());
-                    ImGui::Separator();
+                ImGui::PushID(i);
+                if (ImGui::Button(labels[i], ImVec2(X(bw), Y(h))) && sel != i) {
+                    sel = i;
+                    changed = true;
                 }
-                ImGui::EndChild();
+                ImGui::PopID();
+                if (selected) ImGui::PopStyleColor(2);
             }
-        }
-
-        ImGui::LabelText("##label", "%s", translationFriends[current_language]);
-
-        if (!friends.empty()) {
-            if (i_have_lobby) {
-                std::string inviteAll(translationInviteAll[current_language]);
-                inviteAll.append("##PopupInviteAllFriends");
-                if (ImGui::Button(inviteAll.c_str())) { // if btn clicked
-                    invite_all_friends_clicked = true;
-                }
+            ImGui::PopFont();
+            ImGui::PopID();
+            return changed;
+        };
+        // labelled slider; returns true on edit end (for saving)
+        auto slider_float = [&](const char *id, float x, float y, float w,
+                                const char *label, float *value, float vmin, float vmax,
+                                const char *fmt, const std::string &value_text) {
+            draw_text(x, y, 20.0f, text_col(fade), label);
+            draw_text(x + w, y, 20.0f, sub_col(fade), value_text, 2);
+            ImGui::PushID(id);
+            ImGui::SetCursorPos(ImVec2(X(x), Y(y + 34.0f)));
+            ImGui::PushItemWidth(X(w));
+            ImGui::PushFont(NULL, 18.0f * sx);
+            ImGui::SliderFloat("##slider", value, vmin, vmax, fmt);
+            const bool done = ImGui::IsItemDeactivatedAfterEdit();
+            ImGui::PopFont();
+            ImGui::PopItemWidth();
+            ImGui::PopID();
+            return done;
+        };
+        auto slider_int = [&](const char *id, float x, float y, float w,
+                              const char *label, int *value, int vmin, int vmax,
+                              const std::string &value_text) {
+            draw_text(x, y, 20.0f, text_col(fade), label);
+            draw_text(x + w, y, 20.0f, sub_col(fade), value_text, 2);
+            ImGui::PushID(id);
+            ImGui::SetCursorPos(ImVec2(X(x), Y(y + 34.0f)));
+            ImGui::PushItemWidth(X(w));
+            ImGui::PushFont(NULL, 18.0f * sx);
+            ImGui::SliderInt("##slider", value, vmin, vmax, "%d");
+            const bool done = ImGui::IsItemDeactivatedAfterEdit();
+            ImGui::PopFont();
+            ImGui::PopItemWidth();
+            ImGui::PopID();
+            return done;
+        };
+        auto preview_popup = [&]() {
+            Overlay_Achievement ach{};
+            ach.title = "プレビュー：トロフィー名";
+            ach.description = "トロフィーを獲得しました！";
+            ach.achieved = true;
+            if (achievements.size()) {
+                size_t rand_idx = common_helpers::rand_number(achievements.size() - 1);
+                auto &rand_ach = achievements[rand_idx];
+                try_load_ach_icon(rand_ach, true, settings->paginated_achievements_icons == 0);
+                ach.icon = rand_ach.icon;
+                ach.icon_gray = rand_ach.icon_gray;
+                ach.name = rand_ach.name;
             }
+            post_achievement_notification(ach, false);
+        };
 
-            if (ImGuiHelper_BeginListBox("##label", static_cast<int>(friends.size()))) {
-                std::for_each(friends.begin(), friends.end(), [this](std::pair<Friend const, friend_window_state> &i) {
-                    ImGui::PushID(i.second.id-base_friend_window_id+base_friend_item_id);
-
-                    ImGui::Selectable(i.second.window_title.c_str(), false, ImGuiSelectableFlags_AllowDoubleClick);
-                    build_friend_context_menu(i.first, i.second);
-                    if (ImGui::IsItemClicked() && ImGui::IsMouseDoubleClicked(0)) {
-                        i.second.window_state |= window_state_show;
-                    }
-
-                    ImGui::PopID();
-
-                    build_friend_window(i.first, i.second);
-                });
-                ImGui::EndListBox();
-            }
-        }
-
-        // user clicked on "show achievements" button
-        if (show_achievements && achievements.size()) {
-            ImGui::SetNextWindowSizeConstraints(ImVec2(ImGui::GetFontSize() * 32, ImGui::GetFontSize() * 32), ImVec2(8192, 8192));
-            ImGui::SetNextWindowBgAlpha(1.0f);
-            ImGui::SetNextWindowPos(ImVec2(ImGui::GetFontSize() * 4, std::max(ImGui::GetFontSize() * 10, io.DisplaySize.y * 0.15f)), ImGuiCond_FirstUseEver);
-            if (ImGui::Begin(translationAchievementWindow[current_language], &show_achievements)) {
-                ImGui::Text("%s", translationListOfAchievements[current_language]);
-                ImGui::BeginChild(translationAchievements[current_language]);
-
-                // Build sorted index lists: unlocked by time desc, locked in API order
-                std::vector<size_t> unlocked_idx, locked_idx;
-                unlocked_idx.reserve(achievements.size());
-                locked_idx.reserve(achievements.size());
-                for (size_t i = 0; i < achievements.size(); ++i) {
-                    if (achievements[i].achieved)
-                        unlocked_idx.push_back(i);
-                    else
-                        locked_idx.push_back(i);
-                }
-                std::sort(unlocked_idx.begin(), unlocked_idx.end(),
-                    [this](size_t a, size_t b) {
-                        return achievements[a].unlock_time > achievements[b].unlock_time;
-                    });
-                std::sort(locked_idx.begin(), locked_idx.end(),
-                    [this](size_t a, size_t b) {
-                        float pct_a = achievements[a].unlock_percentage;
-                        float pct_b = achievements[b].unlock_percentage;
-                        if (pct_a < 0.0f && pct_b < 0.0f) return false;
-                        if (pct_a < 0.0f) return false;
-                        if (pct_b < 0.0f) return true;
-                        return pct_a > pct_b;
-                    });
-
-                // Lambda to render a single achievement card
-                auto render_ach = [this](Overlay_Achievement &x) {
-                    const bool achieved = x.achieved;
-                    const bool hidden = x.hidden && !achieved;
-
-                    if (x.unlock_percentage < 0.0f && x.name.size()) {
-                        x.unlock_percentage = static_cast<float>(
-                            get_steam_client()->steam_user_stats->GetAchievementUnlockPercentage(x.name.c_str()));
-                    }
-
-                    // Load only the icon matching the current state.
-                    // The other variant is loaded by the background pagination or on state change.
-                    try_load_ach_icon(x, achieved, settings->paginated_achievements_icons == 0);
-
-                    ImGui::Separator();
-
-                    bool could_create_ach_table_entry = false;
-                    if (x.icon->GetResourceId() != 0 || x.icon_gray->GetResourceId() != 0) {
-                        if (ImGui::BeginTable(x.title.c_str(), 2)) {
-                            could_create_ach_table_entry = true;
-
-                            ImGui::TableSetupColumn("imgui_table_image", ImGuiTableColumnFlags_WidthFixed, settings->overlay_appearance.icon_size);
-                            ImGui::TableSetupColumn("imgui_table_text");
-                            ImGui::TableNextRow(ImGuiTableRowFlags_None, settings->overlay_appearance.icon_size);
-
-                            ImGui::TableSetColumnIndex(0);
-                            auto &icon_rsrc = achieved ? x.icon : x.icon_gray;
-                            if (icon_rsrc->GetResourceId() != 0) {
-                                ImGui::Image(
-                                    icon_rsrc->GetResourceId(),
-                                    ImVec2(settings->overlay_appearance.icon_size, settings->overlay_appearance.icon_size)
-                                );
-
-                                if (achieved && x.unlock_percentage >= 0.0f && x.unlock_percentage <= 10.0f) {
-                                    const ImVec2 icon_min = ImGui::GetItemRectMin();
-                                    const ImVec2 icon_max = ImGui::GetItemRectMax();
-                                    ImDrawList* dl = ImGui::GetWindowDrawList();
-                                    // Glowing border: a solid gold inner line + a few semi-transparent
-                                    // concentric outlines expanding outward, fading to transparent.
-                                    const float rounding = settings->overlay_appearance.notification_rounding;
-                                    const int   steps = 3;
-                                    const float step_px = 1.5f;
-                                    const float max_expand = step_px * (float)steps;
-                                    // Clip to the child window bounds on Y so the glow doesn't
-                                    // bleed when the achievement scrolls out of view, but still
-                                    // extend past the table cell on X for the full glow width.
-                                    const ImVec2 win_min = ImGui::GetWindowPos();
-                                    const ImVec2 win_max = ImVec2(
-                                        win_min.x + ImGui::GetWindowWidth(),
-                                        win_min.y + ImGui::GetWindowHeight());
-                                    dl->PushClipRect(
-                                        ImVec2(icon_min.x - max_expand, (std::max)(icon_min.y - max_expand, win_min.y)),
-                                        ImVec2(icon_max.x + max_expand, (std::min)(icon_max.y + max_expand, win_max.y)),
-                                        false);
-                                    for (int i = steps; i >= 1; --i) {
-                                        float expand = step_px * (float)i;
-                                        ImVec2 lo(icon_min.x - expand, icon_min.y - expand);
-                                        ImVec2 hi(icon_max.x + expand, icon_max.y + expand);
-                                        int a = (int)(90.0f * (1.0f - (float)(i - 1) / (float)steps));
-                                        dl->AddRect(lo, hi, IM_COL32(218, 165, 32, a), rounding + expand, 0, 2.0f);
-                                    }
-                                    // Solid bright inner line
-                                    dl->AddRect(icon_min, icon_max,
-                                                IM_COL32(255, 215, 90, 220), rounding, 0, 2.0f);
-                                    dl->PopClipRect();
-                                }
-                            }
-
-                            ImGui::TableSetColumnIndex(1);
-                            // the next column is the achievement text below
-                        }
-                    }
-
-                    ImGui::Text("%s", x.title.c_str());
-                    if (x.unlock_percentage >= 0.0f) {
-                        float display_pct = x.unlock_percentage;
-                        if (display_pct < 0.1f) {
-                            display_pct = 0.1f;
-                        }
-                        char pct_buf[32];
-                        snprintf(pct_buf, sizeof(pct_buf), "%.1f%%", display_pct);
-                        ImGui::SameLine(ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(pct_buf).x);
-                        if (achieved && x.unlock_percentage <= 10.0f) {
-                            ImGui::TextColored(ImVec4(218.0f / 255.0f, 165.0f / 255.0f, 32.0f / 255.0f, 1.0f), "%s", pct_buf);
-                        } else {
-                            ImGui::TextDisabled("%s", pct_buf);
-                        }
-                    }
-
-                    if (hidden) {
-                        ImGui::Text("%s", translationHiddenAchievement[current_language]);
-                        ImGui::SameLine();
-
-                        ImGui::PushID(&x);
-                        ImGui::SmallButton(translationShow[current_language]);
-                        bool show = ImGui::IsItemActive();
-                        ImGui::PopID();
-
-                        if (show) {
-                            ImGui::TextWrapped("%s", x.description.c_str());
-                        }
-                    } else {
-                        ImGui::TextWrapped("%s", x.description.c_str());
-                    }
-
-                    if (achieved) {
-                        char buffer[80]{};
-                        time_t unlock_time = (time_t)x.unlock_time;
-                        struct tm unlock_tm{};
-#ifdef _MSC_VER
-                        localtime_s(&unlock_tm, &unlock_time);
-#else
-                        localtime_r(&unlock_time, &unlock_tm);
-#endif
-                        size_t written = std::strftime(buffer, sizeof(buffer), settings->overlay_appearance.ach_unlock_datetime_format.c_str(), &unlock_tm);
-                        if (!written) {
-                            std::strftime(buffer, sizeof(buffer), "%Y/%m/%d - %H:%M:%S", &unlock_tm);
-                        }
-
-                        ImGui::TextColored(ImVec4(0, 255, 0, 255), translationAchievedOn[current_language], buffer);
-                    } else {
-                        ImGui::TextColored(ImVec4(255, 0, 0, 255), "%s", translationNotAchieved[current_language]);
-                    }
-
-                    add_ach_progressbar(x);
-
-                    if (could_create_ach_table_entry) ImGui::EndTable();
-
-                    ImGui::Separator();
-                };
-
-                // --- Unlocked section ---
-                if (ImGui::CollapsingHeader(translationUnlocked[current_language], settings->overlay_appearance.unlocked_expanded ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None)) {
-                    if (unlocked_idx.empty()) {
-                        ImGui::TextDisabled(translationNoUnlockedAchievements[current_language]);
-                    } else {
-                        for (auto idx : unlocked_idx) {
-                            render_ach(achievements[idx]);
-                        }
-                    }
-                }
-
-                // --- Locked section ---
-                if (ImGui::CollapsingHeader(translationLocked[current_language], settings->overlay_appearance.locked_expanded ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None)) {
-                    if (locked_idx.empty()) {
-                        ImGui::TextDisabled(translationAllAchievementsUnlocked[current_language]);
-                    } else {
-                        for (auto idx : locked_idx) {
-                            render_ach(achievements[idx]);
-                        }
-                    }
-                }
-
-                ImGui::EndChild();
-            }
-
-            ImGui::End();
-        }
-
-        // user clicked on "settings" button
-        if (show_settings) {
-            ImGui::SetNextWindowBgAlpha(1.0f);
-            if (ImGui::Begin(translationGlobalSettingsWindow[current_language], &show_settings)) {
-                ImGui::Text("%s", translationGlobalSettingsWindowDescription[current_language]);
-
-                ImGui::Separator();
-
-                ImGui::Text("%s", translationUsername[current_language]);
-                ImGui::SameLine();
-                ImGui::InputText("##username", username_text, sizeof(username_text), 0);
-
-                ImGui::Separator();
-
-                ImGui::Text("%s", translationLanguage[current_language]);
-                ImGui::ListBox("##language", &current_language, valid_languages, sizeof(valid_languages) / sizeof(valid_languages[0]), 7);
-                ImGui::Text(translationSelectedLanguage[current_language], valid_languages[current_language]);
-
-                ImGui::Separator();
-
-                ImGui::Text("%s", translationRestartTheGameToApply[current_language]);
-                if (ImGui::Button(translationSave[current_language])) {
-                    save_settings = true;
-                    show_settings = false;
-                }
-            }
-
-            ImGui::End();
-        }
-
-        // we have a url to open/display
-        if (show_url.size()) {
-            std::string url = show_url;
-            bool show = true;
-            ImGui::SetNextWindowBgAlpha(1.0f);
-            if (ImGui::Begin(URL_WINDOW_NAME, &show)) {
-                ImGui::Text("%s", translationSteamOverlayURL[current_language]);
-                ImGui::Spacing();
-
-                ImGui::PushItemWidth(ImGui::CalcTextSize(url.c_str()).x + 20);
-                ImGui::InputText("##url_copy", (char *)url.data(), url.size(), ImGuiInputTextFlags_ReadOnly);
-                ImGui::PopItemWidth();
-
-                ImGui::Spacing();
-                if (ImGui::Button(translationClose[current_language]) || !show)
-                    show_url = "";
-                // ImGui::SetWindowSize(ImVec2(ImGui::CalcTextSize(url.c_str()).x + 10, 0));
-            }
-
-            ImGui::End();
-        }
-
-        bool show_warning = warn_local_save || warn_bad_appid;
-        if (show_warning) {
-            ImGui::SetNextWindowSizeConstraints(ImVec2(ImGui::GetFontSize() * 32, ImGui::GetFontSize() * 32), ImVec2(8192, 8192));
-            ImGui::SetNextWindowFocus();
-            ImGui::SetNextWindowBgAlpha(1.0f);
-            if (ImGui::Begin(translationWarning[current_language], &show_warning)) {
-                if (warn_bad_appid) {
-                    ImGui::TextColored(ImVec4(255, 0, 0, 255),
-                        "%s %s %s",
-                        translationWarning[current_language], translationWarning[current_language], translationWarning[current_language]);
-                    ImGui::TextWrapped("%s", translationWarningDescription_badAppid[current_language]);
-                    ImGui::TextColored(ImVec4(255, 0, 0, 255),
-                        "%s %s %s",
-                        translationWarning[current_language], translationWarning[current_language], translationWarning[current_language]);
-                }
-                if (warn_local_save) {
-                    ImGui::TextColored(ImVec4(255, 0, 0, 255),
-                        "%s %s %s",
-                        translationWarning[current_language], translationWarning[current_language], translationWarning[current_language]);
-                    ImGui::TextWrapped("%s", translationWarningDescription_localSave[current_language]);
-                    ImGui::TextColored(ImVec4(255, 0, 0, 255),
-                        "%s %s %s",
-                        translationWarning[current_language], translationWarning[current_language], translationWarning[current_language]);
-                }
-            }
-
-            ImGui::End();
-            // if button closed, don't show the warning again
-            if (!show_warning) {
-                warn_local_save = false;
-                warn_bad_appid = false;
-            }
-        }
-        // --- Achievement popup settings panel (Phase 1) ---
+        // ---------- header ----------
+        draw_text(64, 42, 34.0f, text_col(1.0f), st.game_title);
         {
-            bool &show_popup_panel = popup_cfg::panel_visible();
-            if (show_popup_panel) {
-                popup_cfg::ensure_loaded(settings);
-                popup_cfg::PopupSettings &pcfg = popup_cfg::get();
+            char sub[64]{};
+            snprintf(sub, sizeof(sub), "AppID: %u", settings->get_local_game_id().AppID());
+            draw_text(64, 92, 20.0f, sub_col(1.0f), sub);
+        }
+        draw_text(1704, 36, 46.0f, text_col(1.0f), st.clock_time, 2);
+        draw_text(1704, 96, 21.0f, sub_col(1.0f), st.clock_date, 2);
 
-                ImGui::SetNextWindowPos(ImVec2(16.0f, 150.0f), ImGuiCond_FirstUseEver);
-                ImGui::SetNextWindowBgAlpha(1.0f);
-                if (ImGui::Begin("ポップアップ設定##popup_panel", &show_popup_panel,
-                        ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
-                    ImGui::PushItemWidth(300.0f);
+        // ---------- left: trophy aggregate card ----------
+        {
+            const bool hovered = mouse_in(64, 184, 760, 330);
+            draw_card(64, 184, 760, 330, 1.0f, st.screen == HomeScreen::AchList, hovered);
+            draw_text(104, 212, 28.0f, text_col(1.0f), "トロフィー");
+            const int rate = st.total > 0 ? (int)(100.0f * st.unlocked / st.total + 0.5f) : 0;
+            char buf[64]{};
+            snprintf(buf, sizeof(buf), "達成率 %d%%", rate);
+            draw_text(784, 218, 24.0f, accent_col(1.0f), buf, 2);
+            dl->AddRectFilled(ImVec2(X(104), Y(268)), ImVec2(X(784), Y(282)),
+                              COL(255, 255, 255, 46), 7.0f * sx);
+            if (st.total > 0 && st.unlocked > 0) {
+                dl->AddRectFilled(ImVec2(X(104), Y(268)),
+                                  ImVec2(X(104.0f + 680.0f * st.unlocked / st.total), Y(282)),
+                                  accent_col(1.0f), 7.0f * sx);
+            }
+            snprintf(buf, sizeof(buf), "%d / %d 獲得", st.unlocked, st.total);
+            draw_text(104, 294, 20.0f, sub_col(1.0f), buf);
+            static const char *grade_labels[] = {"ゴールド", "シルバー", "ブロンズ"};
+            static const int grade_order[] = {2, 1, 0};
+            for (int i = 0; i < 3; ++i) {
+                const int grade = grade_order[i];
+                const float gx = 104.0f + i * 232.0f;
+                dl->AddRectFilled(ImVec2(X(gx), Y(348)), ImVec2(X(gx + 208), Y(476)),
+                                  COL(255, 255, 255, 22), 18.0f * sx);
+                dl->AddRect(ImVec2(X(gx), Y(348)), ImVec2(X(gx + 208), Y(476)),
+                            edge_col(1.0f), 18.0f * sx, 0, 1.0f);
+                draw_cup(gx + 104, 388, 1.0f, grade_color(grade, 1.0f));
+                snprintf(buf, sizeof(buf), "%d / %d", st.grade_unlocked[grade], st.grade_total[grade]);
+                draw_text(gx + 104, 418, 26.0f, text_col(1.0f), buf, 1);
+                draw_text(gx + 104, 448, 18.0f, sub_col(1.0f), grade_labels[i], 1);
+            }
+            if (hovered && ImGui::IsMouseClicked(0)) {
+                set_screen(HomeScreen::AchList);
+            }
+        }
 
-                    ImGui::Text("デザイン");
+        // ---------- left: progress card (wheel scroll + click) ----------
+        {
+            const bool hovered = mouse_in(64, 542, 760, 386);
+            draw_card(64, 542, 760, 386, 1.0f, st.screen == HomeScreen::Progress, hovered);
+            draw_text(104, 570, 28.0f, text_col(1.0f), "あと少しで取れるトロフィー");
+            ImGui::SetCursorPos(ImVec2(X(84), Y(624)));
+            if (ImGui::BeginChild("##home_progress", ImVec2(X(720), Y(288)), false,
+                    ImGuiWindowFlags_NoScrollbar)) {
+                ImDrawList *cdl = ImGui::GetWindowDrawList();
+                const ImVec2 origin = ImGui::GetWindowPos();
+                const float scroll = ImGui::GetScrollY();
+                const float row_h = 74.0f;
+                ImGui::Dummy(ImVec2(X(700), Y(row_h * (float)st.progress_idx.size())));
+                cdl->PushClipRect(origin, ImVec2(origin.x + X(720), origin.y + Y(288)), true);
+                for (size_t i = 0; i < st.progress_idx.size(); ++i) {
+                    const auto &ach = achievements[st.progress_idx[i]];
+                    const float ry = 624.0f + row_h * (float)i - scroll / sy;
+                    if (ry + row_h < 624.0f || ry > 912.0f) continue;
+                    auto P = [&](float x, float y) { return ImVec2(X(x), Y(y)); };
+                    // cup
+                    const ImU32 cup = grade_color(ach_grade(ach), 1.0f);
+                    const float cx = 128.0f, cy = ry + 24.0f, cs = 0.62f;
+                    auto Q = [&](float dx, float dy) { return P(cx + dx * cs, cy + dy * cs); };
+                    cdl->AddQuadFilled(Q(-16, -24), Q(16, -24), Q(11, 2), Q(-11, 2), cup);
+                    cdl->PathArcTo(Q(-17, -13), 9.0f * sx * cs, 1.57f, 4.71f, 24);
+                    cdl->PathStroke(cup, 0, 3.0f * sx * cs);
+                    cdl->PathArcTo(Q(17, -13), 9.0f * sx * cs, -1.57f, 1.57f, 24);
+                    cdl->PathStroke(cup, 0, 3.0f * sx * cs);
+                    cdl->AddRectFilled(Q(-3, 2), Q(3, 14), cup);
+                    cdl->AddRectFilled(Q(-13, 14), Q(13, 19), cup);
+                    // title / description (clipped to the text column)
+                    cdl->PushClipRect(P(166, ry), P(452, ry + 62), true);
+                    cdl->AddText(font_default, 23.0f * sx, P(166, ry), text_col(1.0f), ach.title.c_str());
+                    cdl->AddText(font_default, 18.0f * sx, P(166, ry + 34), sub_col(1.0f), ach.description.c_str());
+                    cdl->PopClipRect();
+                    const float rate = ach.max_progress
+                        ? (float)ach.progress / (float)ach.max_progress : 0.0f;
+                    char buf[32]{};
+                    snprintf(buf, sizeof(buf), "%d%%", (int)(rate * 100.0f + 0.5f));
+                    ImVec2 ts = font_default->CalcTextSizeA(22.0f * sx, 100000.0f, 0.0f, buf);
+                    cdl->AddText(font_default, 22.0f * sx, ImVec2(X(784) - ts.x, Y(ry + 2)),
+                                 accent_col(1.0f), buf);
+                    cdl->AddRectFilled(P(470, ry + 42), P(784, ry + 52),
+                                       COL(255, 255, 255, 46), 5.0f * sx);
+                    if (rate > 0.0f) {
+                        cdl->AddRectFilled(P(470, ry + 42), P(470.0f + 314.0f * rate, ry + 52),
+                                           accent_col(1.0f), 5.0f * sx);
+                    }
+                }
+                if (st.progress_idx.empty()) {
+                    cdl->AddText(font_default, 20.0f * sx, ImVec2(X(104), Y(640)),
+                                 sub_col(1.0f), "進捗のあるトロフィーはありません");
+                }
+                cdl->PopClipRect();
+            }
+            ImGui::EndChild();
+            if (hovered && ImGui::IsMouseClicked(0)) {
+                set_screen(HomeScreen::Progress);
+            }
+        }
+
+        // ---------- right pane ----------
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, fade < 0.01f ? 0.01f : fade);
+        if (st.screen == HomeScreen::Home) {
+            struct Tile { const char *title; const char *desc; HomeScreen screen; };
+            static const Tile tiles[] = {
+                {"ポップアップ設定", "デザイン・アニメーション・音・フォント", HomeScreen::Popup},
+                {"コントローラー振動設定", "強さ・最小持続時間", HomeScreen::Rumble},
+                {"マスター設定", "透過度・言語・表示の切り替え", HomeScreen::Master},
+                {"その他", "ユーザー情報・フレンド・通知履歴など", HomeScreen::Other},
+            };
+            for (int i = 0; i < 4; ++i) {
+                const float ty = 184.0f + i * 128.0f;
+                const bool hovered = mouse_in(856, ty, 848, 108);
+                draw_card(856, ty, 848, 108, fade, false, hovered);
+                dl->AddCircle(ImVec2(X(932), Y(ty + 54)), 26.0f * sx, text_col(fade), 48, 2.5f * sx);
+                draw_text(932, ty + 38, 30.0f, text_col(fade), "›", 1);
+                draw_text(990, ty + 22, 29.0f, text_col(fade), tiles[i].title);
+                draw_text(990, ty + 64, 20.0f, sub_col(fade), tiles[i].desc);
+                if (hovered && ImGui::IsMouseClicked(0)) {
+                    set_screen(tiles[i].screen);
+                }
+            }
+            // playtime + exit
+            draw_card(856, 716, 848, 212, fade, false, false);
+            draw_text(896, 744, 22.0f, sub_col(fade), "プレイ時間");
+            {
+                std::string playtime_text = "セッション --:--:--　累計 --:--:--";
+                if (playtime_counter) {
+                    auto fmt_hms = [](uint64_t sec) {
+                        char buf[32]{};
+                        snprintf(buf, sizeof(buf), "%llu:%02llu:%02llu",
+                            (unsigned long long)(sec / 3600),
+                            (unsigned long long)((sec / 60) % 60),
+                            (unsigned long long)(sec % 60));
+                        return std::string(buf);
+                    };
+                    playtime_text = "セッション " + fmt_hms(playtime_counter->session_seconds()) +
+                                    "　累計 " + fmt_hms(playtime_counter->seconds());
+                }
+                draw_text(896, 780, 27.0f, text_col(fade), playtime_text);
+            }
+            draw_text(896, 852, 20.0f, sub_col(fade), "Shift + Tab で閉じる");
+            ImGui::SetCursorPos(ImVec2(X(1180), Y(836)));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.16f, 0.16f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.96f, 0.27f, 0.27f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.72f, 0.10f, 0.10f, 1.0f));
+            ImGui::PushFont(NULL, 27.0f * sx);
+            if (ImGui::Button("ゲームを終了する##home_exit", ImVec2(X(484), Y(64)))) {
+                PRINT_DEBUG("exit game button clicked");
+#ifdef __WINDOWS__
+                ExitProcess(0);
+#else
+                std::_Exit(0);
+#endif
+            }
+            ImGui::PopFont();
+            ImGui::PopStyleColor(3);
+        } else {
+            // detail pane background + back affordance + title
+            draw_card(856, 184, 848, 744, fade, false, false);
+            const char *detail_title = "";
+            switch (st.screen) {
+                case HomeScreen::AchList: detail_title = "実績一覧"; break;
+                case HomeScreen::Progress: detail_title = "トロフィー進捗"; break;
+                case HomeScreen::Popup: detail_title = "ポップアップ設定"; break;
+                case HomeScreen::Rumble: detail_title = "コントローラー振動設定"; break;
+                case HomeScreen::Master: detail_title = "マスター設定"; break;
+                case HomeScreen::Other: detail_title = "その他"; break;
+                default: break;
+            }
+            ImGui::SetCursorPos(ImVec2(X(896), Y(208)));
+            ImGui::PushFont(NULL, 20.0f * sx);
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.12f));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.78f, 1.0f, 1.0f));
+            if (ImGui::Button("‹ 戻る##home_back", ImVec2(X(120), Y(36)))) {
+                set_screen(HomeScreen::Home);
+            }
+            ImGui::PopStyleColor(3);
+            ImGui::PopFont();
+            draw_text(896, 252, 30.0f, text_col(fade), detail_title);
+
+            if (st.screen == HomeScreen::AchList || st.screen == HomeScreen::Progress) {
+                const auto &list = (st.screen == HomeScreen::AchList) ? st.ach_idx : st.progress_idx;
+                ImGui::SetCursorPos(ImVec2(X(896), Y(306)));
+                if (ImGui::BeginChild("##home_ach_list", ImVec2(X(768), Y(596)), false)) {
+                    ImGui::PushFont(NULL, 20.0f * sx);
+                    for (size_t idx : list) {
+                        auto &ach = achievements[idx];
+                        const bool achieved = ach.achieved;
+                        const bool hidden = ach.hidden && !achieved;
+                        try_load_ach_icon(ach, achieved, settings->paginated_achievements_icons == 0);
+                        ImGui::PushID((int)idx);
+                        auto &icon_rsrc = achieved ? ach.icon : ach.icon_gray;
+                        if (icon_rsrc && icon_rsrc->GetResourceId() != 0) {
+                            ImGui::Image(icon_rsrc->GetResourceId(), ImVec2(X(56), Y(56)));
+                            ImGui::SameLine();
+                        }
+                        ImGui::BeginGroup();
+                        ImGui::Text("%s", ach.title.c_str());
+                        ImGui::SameLine();
+                        {
+                            char buf[32]{};
+                            if (achieved) {
+                                char date_buf[64]{};
+                                time_t unlock_time = (time_t)ach.unlock_time;
+                                struct tm unlock_tm{};
+#ifdef _MSC_VER
+                                localtime_s(&unlock_tm, &unlock_time);
+#else
+                                localtime_r(&unlock_time, &unlock_tm);
+#endif
+                                if (!std::strftime(date_buf, sizeof(date_buf), "%Y/%m/%d", &unlock_tm)) {
+                                    date_buf[0] = '\0';
+                                }
+                                snprintf(buf, sizeof(buf), "獲得済み %s", date_buf);
+                                ImGui::TextColored(ImVec4(0.55f, 0.95f, 0.65f, 1.0f), "%s", buf);
+                            } else if (ach.max_progress > 0) {
+                                snprintf(buf, sizeof(buf), "%u / %u（%d%%）", ach.progress, ach.max_progress,
+                                    (int)(100.0f * ach.progress / ach.max_progress + 0.5f));
+                                ImGui::TextColored(ImVec4(0.55f, 0.78f, 1.0f, 1.0f), "%s", buf);
+                            } else {
+                                ImGui::TextDisabled("未獲得");
+                            }
+                        }
+                        if (hidden) {
+                            ImGui::TextDisabled("%s", translationHiddenAchievement[current_language]);
+                        } else if (!ach.description.empty()) {
+                            ImGui::PushTextWrapPos(X(740));
+                            ImGui::TextWrapped("%s", ach.description.c_str());
+                            ImGui::PopTextWrapPos();
+                        }
+                        if (!achieved && ach.max_progress > 0) {
+                            ImGui::ProgressBar((float)ach.progress / (float)ach.max_progress,
+                                               ImVec2(X(640), Y(14)), "");
+                        }
+                        ImGui::EndGroup();
+                        ImGui::Separator();
+                        ImGui::PopID();
+                    }
+                    if (list.empty()) {
+                        ImGui::TextDisabled("表示できるトロフィーはありません");
+                    }
+                    ImGui::PopFont();
+                }
+                ImGui::EndChild();
+            } else if (st.screen == HomeScreen::Popup) {
+                // preview button (top-right of the detail pane)
+                ImGui::SetCursorPos(ImVec2(X(1400), Y(244)));
+                ImGui::PushFont(NULL, 20.0f * sx);
+                if (ImGui::Button("プレビュー##home_popup_preview", ImVec2(X(264), Y(48)))) {
+                    preview_popup();
+                }
+                ImGui::PopFont();
+                static const char *tab_labels[] = {"基本", "フォント"};
+                if (segmented("home_popup_tab", 896, 306, 368, 42, tab_labels, 2, st.popup_tab)) {
+                    // tab switch only, nothing to save
+                }
+                if (st.popup_tab == 0) {
+                    draw_text(896, 366, 20.0f, text_col(fade), "デザイン");
                     static const char *design_labels[] = {
-                        "HUDサークル", "オービタル・リング",
-                        "スマホ通知風・ライト", "スマホ通知風・ダーク", "PS4風"
+                        "HUD", "軌道リング", "通知・明", "通知・暗", "PS4風"
                     };
-                    if (ImGui::Combo("##popup_design", &pcfg.design, design_labels, 5)) {
+                    if (segmented("home_popup_design", 896, 398, 768, 42, design_labels, 5, pcfg.design)) {
                         popup_cfg::save();
                     }
-
-                    ImGui::Text("アニメーション");
-                    static const char *anim_labels[] = {
-                        "スライド", "フェード", "拡大", "なし"
-                    };
-                    if (ImGui::Combo("##popup_animation", &pcfg.animation, anim_labels, 4)) {
+                    draw_text(896, 456, 20.0f, text_col(fade), "アニメーション");
+                    static const char *anim_labels[] = {"スライド", "フェード", "拡大", "なし"};
+                    if (segmented("home_popup_anim", 896, 488, 768, 42, anim_labels, 4, pcfg.animation)) {
                         popup_cfg::save();
                     }
-
-                    ImGui::Separator();
-
-                    ImGui::Text("表示位置");
-                    bool pos_changed = false;
-                    pos_changed |= ImGui::RadioButton("左上##pos_tl", &pcfg.position, 0);
-                    ImGui::SameLine();
-                    pos_changed |= ImGui::RadioButton("右上##pos_tr", &pcfg.position, 1);
-                    pos_changed |= ImGui::RadioButton("左下##pos_bl", &pcfg.position, 2);
-                    ImGui::SameLine();
-                    pos_changed |= ImGui::RadioButton("右下##pos_br", &pcfg.position, 3);
-                    if (pos_changed) popup_cfg::save();
-
-                    ImGui::Separator();
-
-                    ImGui::Text("通知サウンド");
+                    draw_text(896, 546, 20.0f, text_col(fade), "表示位置");
+                    static const char *pos_labels[] = {"左上", "右上", "左下", "右下"};
+                    if (segmented("home_popup_pos", 896, 578, 768, 42, pos_labels, 4, pcfg.position)) {
+                        popup_cfg::save();
+                    }
+                    {
+                        char buf[32]{};
+                        snprintf(buf, sizeof(buf), "%.1f秒", pcfg.duration_sec);
+                        if (slider_float("home_popup_duration", 896, 638, 368, "表示時間",
+                                &pcfg.duration_sec, 2.0f, 15.0f, "%.1f", buf)) {
+                            popup_cfg::save();
+                        }
+                        float opacity_pct = pcfg.opacity * 100.0f;
+                        snprintf(buf, sizeof(buf), "%.0f%%", opacity_pct);
+                        const bool done = slider_float("home_popup_opacity", 1296, 638, 368, "背景の透過率",
+                                &opacity_pct, 0.0f, 100.0f, "%.0f", buf);
+                        pcfg.opacity = opacity_pct / 100.0f;
+                        if (done) popup_cfg::save();
+                        float scale_pct = pcfg.scale * 100.0f;
+                        snprintf(buf, sizeof(buf), "%.0f%%", scale_pct);
+                        const bool done2 = slider_float("home_popup_scale", 896, 716, 368, "大きさ",
+                                &scale_pct, 70.0f, 150.0f, "%.0f", buf);
+                        pcfg.scale = scale_pct / 100.0f;
+                        if (done2) popup_cfg::save();
+                        snprintf(buf, sizeof(buf), "%.0f", pcfg.orbital_hue);
+                        if (slider_float("home_popup_hue", 1296, 716, 260, "オービタルの色相",
+                                &pcfg.orbital_hue, 0.0f, 360.0f, "%.0f", buf)) {
+                            popup_cfg::save();
+                        }
+                        ImGui::SetCursorPos(ImVec2(X(1572), Y(746)));
+                        ImGui::PushFont(NULL, 17.0f * sx);
+                        if (ImGui::Button("リセット##home_hue_reset", ImVec2(X(92), Y(36)))) {
+                            pcfg.orbital_hue = popup_cfg::orbital_default_hue;
+                            popup_cfg::save();
+                        }
+                        ImGui::PopFont();
+                    }
+                    // notification sound
+                    draw_text(896, 794, 20.0f, text_col(fade), "通知サウンド");
                     static std::vector<std::string> sound_files;
                     static bool sound_files_loaded = false;
                     if (!sound_files_loaded) {
@@ -3227,200 +3245,429 @@ void Steam_Overlay::render_main_window()
                         for (size_t i = 0; i < sound_files.size(); ++i) {
                             if (sound_files[i] == pcfg.sound) sound_idx = (int)i + 2;
                         }
-                        if (sound_idx < 0) { // selected file no longer exists: keep showing it
+                        if (sound_idx < 0) {
                             sound_labels.push_back(pcfg.sound);
                             sound_idx = (int)sound_labels.size() - 1;
                         }
                     }
                     std::vector<const char*> sound_label_ptrs;
                     for (const auto &label : sound_labels) sound_label_ptrs.push_back(label.c_str());
-                    if (ImGui::Combo("##popup_sound", &sound_idx, sound_label_ptrs.data(), (int)sound_label_ptrs.size())) {
+                    ImGui::SetCursorPos(ImVec2(X(896), Y(828)));
+                    ImGui::PushItemWidth(X(368));
+                    ImGui::PushFont(NULL, 19.0f * sx);
+                    if (ImGui::Combo("##home_popup_sound", &sound_idx,
+                            sound_label_ptrs.data(), (int)sound_label_ptrs.size())) {
                         if (sound_idx == 0) pcfg.sound = "";
                         else if (sound_idx == 1) pcfg.sound = "none";
                         else if (sound_idx - 2 < (int)sound_files.size()) pcfg.sound = sound_files[sound_idx - 2];
                         popup_cfg::save();
                     }
-                    ImGui::SameLine();
-                    if (ImGui::Button("試聴##popup_sound_preview")) {
+                    ImGui::PopFont();
+                    ImGui::PopItemWidth();
+                    auto play_current_sound = [&]() {
                         auto wav_data = wav_files.find("overlay_achievement_notification.wav");
                         const std::vector<char> *default_data =
                             (wav_files.end() != wav_data && wav_data->second.size()) ? &wav_data->second : nullptr;
                         popup_cfg::play_selected(default_data);
+                    };
+                    ImGui::SetCursorPos(ImVec2(X(1280), Y(828)));
+                    ImGui::PushFont(NULL, 19.0f * sx);
+                    if (ImGui::Button("試聴##home_sound_preview", ImVec2(X(110), Y(40)))) {
+                        play_current_sound();
                     }
-                    if (ImGui::Button("一覧を更新##popup_sound_refresh")) {
+                    ImGui::SetCursorPos(ImVec2(X(1406), Y(828)));
+                    if (ImGui::Button("一覧を更新##home_sound_refresh", ImVec2(X(150), Y(40)))) {
                         sound_files = popup_cfg::scan_sounds();
                     }
-                    ImGui::SameLine();
-                    ImGui::TextDisabled("steam_settings/notification_sounds/ のwav");
-
-                    ImGui::Text("音量");
-                    ImGui::SliderInt("##popup_volume", &pcfg.volume, 0, 100, "%d%%");
-                    if (ImGui::IsItemDeactivatedAfterEdit()) {
-                        popup_cfg::save();
-                        auto wav_data = wav_files.find("overlay_achievement_notification.wav");
-                        const std::vector<char> *default_data =
-                            (wav_files.end() != wav_data && wav_data->second.size()) ? &wav_data->second : nullptr;
-                        popup_cfg::play_selected(default_data);
-                    }
-
-                    ImGui::Separator();
-
-                    ImGui::Text("表示時間");
-                    ImGui::SliderFloat("##popup_duration", &pcfg.duration_sec, 2.0f, 15.0f, "%.1f秒");
-                    if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
-
-                    ImGui::Text("背景の透過率");
-                    float opacity_pct = pcfg.opacity * 100.0f;
-                    if (ImGui::SliderFloat("##popup_opacity", &opacity_pct, 0.0f, 100.0f, "%.0f%%")) {
-                        pcfg.opacity = opacity_pct / 100.0f;
-                    }
-                    if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
-
-                    ImGui::Text("大きさ");
-                    float scale_pct = pcfg.scale * 100.0f;
-                    if (ImGui::SliderFloat("##popup_scale", &scale_pct, 70.0f, 150.0f, "%.0f%%")) {
-                        pcfg.scale = scale_pct / 100.0f;
-                    }
-                    if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
-
-                    if (ImGui::Button("フォント設定##popup_font_toggle", ImVec2(300.0f, 0.0f))) {
-                        popup_cfg::font_window_visible() = !popup_cfg::font_window_visible();
-                    }
-
-                    ImGui::Text("オービタルの色相");
-                    ImGui::PushItemWidth(205.0f);
-                    ImGui::SliderFloat("##popup_orbital_hue", &pcfg.orbital_hue, 0.0f, 360.0f, "%.0f");
-                    if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
-                    ImGui::PopItemWidth();
-                    ImGui::SameLine();
-                    if (ImGui::Button("色をリセット##popup_hue_reset")) {
-                        pcfg.orbital_hue = popup_cfg::orbital_default_hue;
-                        popup_cfg::save();
-                    }
-
-                    ImGui::Separator();
-
-                    if (ImGui::Button("プレビュー表示##popup_preview", ImVec2(300.0f, 36.0f))) {
-                        Overlay_Achievement ach{};
-                        ach.title = "プレビュー：トロフィー名";
-                        ach.description = "トロフィーを獲得しました！";
-                        ach.achieved = true;
-                        if (achievements.size()) {
-                            size_t rand_idx = common_helpers::rand_number(achievements.size() - 1);
-                            auto &rand_ach = achievements[rand_idx];
-                            try_load_ach_icon(rand_ach, true, settings->paginated_achievements_icons == 0);
-                            ach.icon = rand_ach.icon;
-                            ach.icon_gray = rand_ach.icon_gray;
+                    ImGui::PopFont();
+                    {
+                        char buf[32]{};
+                        snprintf(buf, sizeof(buf), "%d%%", pcfg.volume);
+                        if (slider_int("home_popup_volume", 1296, 794, 368, "音量",
+                                &pcfg.volume, 0, 100, buf)) {
+                            popup_cfg::save();
+                            play_current_sound();
                         }
-                        post_achievement_notification(ach, false);
                     }
-                    ImGui::TextDisabled("設定は自動で保存されます");
-
-                    ImGui::PopItemWidth();
-                }
-                ImGui::End();
-            }
-
-            // --- Font settings window (Phase 2.5): separate non-modal
-            // window, per-design values, placed right of the settings panel
-            // (panel sits at x=16 with ~340px width) so they do not overlap ---
-            {
-                bool &show_font_window = popup_cfg::font_window_visible();
-                if (show_font_window) {
-                    popup_cfg::ensure_loaded(settings);
-                    popup_cfg::PopupSettings &pcfg = popup_cfg::get();
+                    draw_text(896, 884, 16.0f, sub_col(fade),
+                        "音声ファイルは共通フォルダの notification_sounds に入れてください");
+                } else {
+                    // font tab (per-design values)
                     auto &fset = pcfg.fonts[pcfg.design];
                     static const char *design_labels[] = {
                         "HUDサークル", "オービタル・リング",
                         "スマホ通知風・ライト", "スマホ通知風・ダーク", "PS4風"
                     };
-
-                    ImGui::SetNextWindowPos(ImVec2(372.0f, 150.0f), ImGuiCond_FirstUseEver);
-                    ImGui::SetNextWindowBgAlpha(1.0f);
-                    if (ImGui::Begin("フォント設定##popup_font_window", &show_font_window,
-                            ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
-                        ImGui::PushItemWidth(300.0f);
-                        ImGui::Text("現在のデザイン：%s", design_labels[pcfg.design]);
-                        ImGui::TextDisabled("デザインごとに保存されます");
-                        ImGui::Separator();
-
-                        ImGui::Text("上段の文字サイズ");
-                        ImGui::SliderFloat("##font_top_size", &fset.top_size, 18.0f, 36.0f, "%.0f");
-                        if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
-
-                        ImGui::Text("下段の文字サイズ");
-                        ImGui::SliderFloat("##font_bottom_size", &fset.bottom_size, 14.0f, 28.0f, "%.0f");
-                        if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
-
-                        ImGui::Text("上段の上下位置");
-                        ImGui::SliderFloat("##font_top_offset", &fset.top_offset, -10.0f, 15.0f, "%.0f");
-                        if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
-
-                        ImGui::Text("下段の上下位置");
-                        ImGui::SliderFloat("##font_bottom_offset", &fset.bottom_offset, -10.0f, 15.0f, "%.0f");
-                        if (ImGui::IsItemDeactivatedAfterEdit()) popup_cfg::save();
-
-                        ImGui::Separator();
-                        if (ImGui::Button("フォント設定をリセット##font_reset", ImVec2(300.0f, 0.0f))) {
-                            fset = popup_cfg::default_font_settings(pcfg.design);
-                            popup_cfg::save();
-                        }
-                        ImGui::PopItemWidth();
+                    {
+                        char buf[128]{};
+                        snprintf(buf, sizeof(buf), "現在のデザイン：%s（デザインごとに保存されます）",
+                            design_labels[pcfg.design]);
+                        draw_text(896, 372, 20.0f, text_col(fade), buf);
                     }
-                    ImGui::End();
-                }
-            }
-
-            // --- Game exit button: bottom-right, deliberately far from the
-            // settings controls, one click with no confirmation (user decision) ---
-            {
-                const ImVec2 btn_size(220.0f, 56.0f);
-                const float margin = 24.0f;
-                ImGui::SetNextWindowPos(
-                    ImVec2(io.DisplaySize.x - btn_size.x - margin, io.DisplaySize.y - btn_size.y - margin),
-                    ImGuiCond_Always);
-                ImGui::SetNextWindowSize(btn_size, ImGuiCond_Always);
-                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-                ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-                if (ImGui::Begin("##exit_game_window", nullptr,
-                        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
-                        ImGuiWindowFlags_NoBackground)) {
-                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.16f, 0.16f, 1.0f));
-                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.96f, 0.27f, 0.27f, 1.0f));
-                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.72f, 0.10f, 0.10f, 1.0f));
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
-                    ImGui::PushFont(NULL, ImGui::GetStyle().FontSizeBase * 1.2f);
-                    if (ImGui::Button("ゲームを終了する##exit_game", btn_size)) {
-                        PRINT_DEBUG("exit game button clicked");
-#ifdef __WINDOWS__
-                        // ExitProcess avoids atexit/DLL-detach deadlocks in the hooked
-                        // process and terminates reliably with one click.
-                        ExitProcess(0);
-#else
-                        std::_Exit(0);
-#endif
+                    char buf[32]{};
+                    snprintf(buf, sizeof(buf), "%.0f", fset.top_size);
+                    if (slider_float("home_font_top_size", 896, 424, 768, "上段の文字サイズ",
+                            &fset.top_size, 18.0f, 36.0f, "%.0f", buf)) popup_cfg::save();
+                    snprintf(buf, sizeof(buf), "%.0f", fset.bottom_size);
+                    if (slider_float("home_font_bottom_size", 896, 504, 768, "下段の文字サイズ",
+                            &fset.bottom_size, 14.0f, 28.0f, "%.0f", buf)) popup_cfg::save();
+                    snprintf(buf, sizeof(buf), "%.0f", fset.top_offset);
+                    if (slider_float("home_font_top_offset", 896, 584, 768, "上段の上下位置",
+                            &fset.top_offset, -10.0f, 15.0f, "%.0f", buf)) popup_cfg::save();
+                    snprintf(buf, sizeof(buf), "%.0f", fset.bottom_offset);
+                    if (slider_float("home_font_bottom_offset", 896, 664, 768, "下段の上下位置",
+                            &fset.bottom_offset, -10.0f, 15.0f, "%.0f", buf)) popup_cfg::save();
+                    ImGui::SetCursorPos(ImVec2(X(896), Y(756)));
+                    ImGui::PushFont(NULL, 19.0f * sx);
+                    if (ImGui::Button("フォント設定をリセット##home_font_reset", ImVec2(X(368), Y(44)))) {
+                        fset = popup_cfg::default_font_settings(pcfg.design);
+                        popup_cfg::save();
                     }
                     ImGui::PopFont();
-                    ImGui::PopStyleColor(4);
                 }
-                ImGui::End();
-                ImGui::PopStyleVar(2);
+            } else if (st.screen == HomeScreen::Rumble) {
+                auto rumble_path = [](const char *name) {
+                    return popup_cfg::shared_dir() + name;
+                };
+                auto read_rumble = [&](const char *name, int fallback, int vmin, int vmax) {
+                    std::ifstream in(std::filesystem::u8path(rumble_path(name)));
+                    if (!in) return fallback;
+                    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    try {
+                        int v = std::stoi(text);
+                        if (v < vmin) v = vmin;
+                        if (v > vmax) v = vmax;
+                        return v;
+                    } catch (...) {
+                        return fallback;
+                    }
+                };
+                auto write_rumble = [&](const char *name, int value) {
+                    std::error_code ec;
+                    std::filesystem::create_directories(
+                        std::filesystem::u8path(popup_cfg::shared_dir()), ec);
+                    std::ofstream out(std::filesystem::u8path(rumble_path(name)),
+                        std::ios::trunc);
+                    if (out) out << value << "\n";
+                };
+                if (!st.rumble_loaded) {
+                    st.rumble_loaded = true;
+                    popup_cfg::migrate_custom_settings_once();
+                    st.rumble_multiplier = read_rumble("rumble_vibration_multiplier.txt", 100, 0, 3200);
+                    st.rumble_min_duration = read_rumble("rumble_min_duration_ms.txt", 250, 0, 1000);
+                    st.rumble_haptic = read_rumble("rumble_haptic_strength.txt", 60, 0, 100);
+                }
+                char buf[32]{};
+                snprintf(buf, sizeof(buf), "%d", st.rumble_multiplier);
+                if (slider_int("home_rumble_multiplier", 896, 340, 768, "振動の強さ（倍率）",
+                        &st.rumble_multiplier, 0, 200, buf)) {
+                    write_rumble("rumble_vibration_multiplier.txt", st.rumble_multiplier);
+                }
+                snprintf(buf, sizeof(buf), "%d ms", st.rumble_min_duration);
+                if (slider_int("home_rumble_min_duration", 896, 440, 768, "最小持続時間",
+                        &st.rumble_min_duration, 0, 1000, buf)) {
+                    write_rumble("rumble_min_duration_ms.txt", st.rumble_min_duration);
+                }
+                snprintf(buf, sizeof(buf), "%d", st.rumble_haptic);
+                if (slider_int("home_rumble_haptic", 896, 540, 768, "触覚パルスの強さ",
+                        &st.rumble_haptic, 0, 100, buf)) {
+                    write_rumble("rumble_haptic_strength.txt", st.rumble_haptic);
+                }
+                draw_text(896, 660, 18.0f, sub_col(fade),
+                    "変更は再起動なしで反映されます（最大1秒）");
+                draw_text(896, 694, 18.0f, sub_col(fade),
+                    "振動設定は共通フォルダの rumble_*.txt に保存されます");
+            } else if (st.screen == HomeScreen::Master) {
+                {
+                    float alpha_pct = pcfg.home_alpha * 100.0f;
+                    char buf[32]{};
+                    snprintf(buf, sizeof(buf), "%.0f%%", alpha_pct);
+                    const bool done = slider_float("home_master_alpha", 896, 330, 768,
+                        "ウィンドウの不透明度", &alpha_pct, 30.0f, 100.0f, "%.0f", buf);
+                    pcfg.home_alpha = alpha_pct / 100.0f;
+                    if (done) popup_cfg::save();
+                }
+                draw_text(896, 430, 20.0f, text_col(fade), "表示の切り替え");
+                ImGui::PushFont(NULL, 20.0f * sx);
+                ImGui::SetCursorPos(ImVec2(X(896), Y(470)));
+                if (ImGui::Checkbox("FPSメーター##home_master_fps", &stats.show_fps)) {
+                    allow_renderer_frame_processing(stats.show_fps);
+                }
+                ImGui::SetCursorPos(ImVec2(X(896), Y(518)));
+                if (ImGui::Checkbox("フレームタイム##home_master_frametime", &stats.show_frametime)) {
+                    allow_renderer_frame_processing(stats.show_frametime);
+                }
+                ImGui::SetCursorPos(ImVec2(X(896), Y(566)));
+                if (ImGui::Checkbox("セッションタイム##home_master_playtime", &stats.show_playtime)) {
+                    allow_renderer_frame_processing(stats.show_playtime);
+                }
+                ImGui::SetCursorPos(ImVec2(X(896), Y(614)));
+                ImGui::Checkbox("通知履歴ウィンドウ##home_master_history", &show_notification_history);
+                ImGui::PopFont();
+
+                draw_text(896, 682, 20.0f, text_col(fade), "言語");
+                ImGui::SetCursorPos(ImVec2(X(896), Y(718)));
+                ImGui::PushItemWidth(X(368));
+                ImGui::PushFont(NULL, 19.0f * sx);
+                ImGui::ListBox("##home_master_language", &current_language, valid_languages,
+                    (int)(sizeof(valid_languages) / sizeof(valid_languages[0])), 5);
+                ImGui::PopFont();
+                ImGui::PopItemWidth();
+                ImGui::SetCursorPos(ImVec2(X(1296), Y(718)));
+                ImGui::PushFont(NULL, 19.0f * sx);
+                if (ImGui::Button("保存##home_master_save", ImVec2(X(160), Y(44)))) {
+                    save_settings = true;
+                }
+                ImGui::PopFont();
+                draw_text(1296, 778, 17.0f, sub_col(fade), "言語の変更は再起動後に反映されます");
+            } else if (st.screen == HomeScreen::Other) {
+                struct Entry { const char *label; const char *desc; int action; };
+                static const Entry entries[] = {
+                    {"ユーザー情報", "名前・Steam ID・プレイ時間", 0},
+                    {"フレンド一覧", "チャット・招待", 1},
+                    {"通知履歴", "最近の通知", 2},
+                    {"スクリーンショット", "ギャラリーを開く", 3},
+                    {"全体設定", "ユーザー名・言語", 4},
+                    {"テスト実績", "テスト通知を表示", 5},
+                    {"Steam IDをコピー", "クリップボードへコピー", 6},
+                };
+                for (int i = 0; i < 7; ++i) {
+                    const float ey = 320.0f + i * 82.0f;
+                    const bool hovered = mouse_in(896, ey, 768, 68);
+                    dl->AddRectFilled(ImVec2(X(896), Y(ey)), ImVec2(X(1664), Y(ey + 68)),
+                        hovered ? COL(70, 140, 240, (int)(110.0f * fade))
+                                : COL(255, 255, 255, (int)(26.0f * fade)), 14.0f * sx);
+                    dl->AddRect(ImVec2(X(896), Y(ey)), ImVec2(X(1664), Y(ey + 68)),
+                                edge_col(fade), 14.0f * sx, 0, 1.0f);
+                    draw_text(932, ey + 10, 23.0f, text_col(fade), entries[i].label);
+                    draw_text(932, ey + 40, 17.0f, sub_col(fade), entries[i].desc);
+                    if (hovered && ImGui::IsMouseClicked(0)) {
+                        switch (entries[i].action) {
+                            case 0: show_user_info = !show_user_info; break;
+                            case 1: st.show_friends_window = !st.show_friends_window; break;
+                            case 2: show_notification_history = !show_notification_history; break;
+                            case 3: show_screenshots_window = !show_screenshots_window; break;
+                            case 4: show_settings = !show_settings; break;
+                            case 5: show_test_achievement(); break;
+                            case 6: {
+                                auto friend_id_str = std::to_string(
+                                    settings->get_local_steam_id().ConvertToUint64());
+                                ImGui::SetClipboardText(friend_id_str.c_str());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ImGui::PopStyleVar(); // alpha
+    }
+    ImGui::End();
+
+    // ---------- legacy windows (opened from その他) ----------
+    {
+        uint32 style_color_stack = apply_global_style_color();
+
+        if (show_user_info) {
+            ImGui::SetNextWindowBgAlpha(1.0f);
+            if (ImGui::Begin("ユーザー情報##legacy_user_info", &show_user_info,
+                    ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
+                ImGui::LabelText("##playinglabel", translationUserPlaying[current_language],
+                    settings->get_local_name(),
+                    settings->get_local_steam_id().ConvertToUint64(),
+                    settings->get_local_game_id().AppID());
+                if (settings->record_playtime && playtime_counter) {
+                    uint64_t session_sec = playtime_counter->session_seconds();
+                    uint64_t total_sec = playtime_counter->seconds();
+                    char session_buf[32]{};
+                    char total_buf[32]{};
+                    snprintf(session_buf, sizeof(session_buf), "%02u:%02u:%02u",
+                        (unsigned)(session_sec / 3600),
+                        (unsigned)((session_sec / 60) % 60),
+                        (unsigned)(session_sec % 60));
+                    snprintf(total_buf, sizeof(total_buf), translationTotalTime[current_language],
+                        (unsigned)(total_sec / 3600),
+                        (unsigned)((total_sec % 3600) / 60));
+                    ImGui::LabelText("##playtime", translationTotalTimeText[current_language],
+                        total_buf, session_buf);
+                }
+            }
+            ImGui::End();
+        }
+
+        if (st.show_friends_window) {
+            ImGui::SetNextWindowBgAlpha(1.0f);
+            if (ImGui::Begin(translationFriends[current_language], &st.show_friends_window,
+                    ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
+                if (friends.empty()) {
+                    ImGui::TextDisabled("フレンドはいません");
+                } else {
+                    if (i_have_lobby) {
+                        std::string inviteAll(translationInviteAll[current_language]);
+                        inviteAll.append("##PopupInviteAllFriends");
+                        if (ImGui::Button(inviteAll.c_str())) {
+                            invite_all_friends_clicked = true;
+                        }
+                    }
+                    if (ImGuiHelper_BeginListBox("##legacy_friends", static_cast<int>(friends.size()))) {
+                        std::for_each(friends.begin(), friends.end(),
+                            [this](std::pair<Friend const, friend_window_state> &i) {
+                                ImGui::PushID(i.second.id - base_friend_window_id + base_friend_item_id);
+                                ImGui::Selectable(i.second.window_title.c_str(), false,
+                                                  ImGuiSelectableFlags_AllowDoubleClick);
+                                build_friend_context_menu(i.first, i.second);
+                                if (ImGui::IsItemClicked() && ImGui::IsMouseDoubleClicked(0)) {
+                                    i.second.window_state |= window_state_show;
+                                }
+                                ImGui::PopID();
+                                build_friend_window(i.first, i.second);
+                            });
+                        ImGui::EndListBox();
+                    }
+                }
+            }
+            ImGui::End();
+        }
+
+        if (show_notification_history) {
+            ImGui::SetNextWindowBgAlpha(1.0f);
+            ImGui::SetNextWindowSize(ImVec2(X(640), Y(480)), ImGuiCond_FirstUseEver);
+            if (ImGui::Begin(translationHistory[current_language], &show_notification_history,
+                    ImGuiWindowFlags_NoCollapse)) {
+                if (ImGui::Button(translationClearAll[current_language])) {
+                    notification_history.clear();
+                    notification_history_cache.clear();
+                    notification_history_cache_dirty = false;
+                }
+                ImGui::Separator();
+                if (notification_history.empty()) {
+                    ImGui::TextDisabled(translationNoNotification[current_language]);
+                } else {
+                    ImGui::BeginChild("##history_scroll");
+                    if (notification_history_cache_dirty) {
+                        notification_history_cache.clear();
+                        notification_history_cache.reserve(notification_history.size());
+                        for (auto it = notification_history.rbegin(); it != notification_history.rend(); ++it) {
+                            const time_t total_sec = std::chrono::duration_cast<std::chrono::seconds>(it->timestamp).count();
+                            struct tm local_tm_buf{};
+#ifdef _MSC_VER
+                            localtime_s(&local_tm_buf, &total_sec);
+#else
+                            localtime_r(&total_sec, &local_tm_buf);
+#endif
+                            const char *type_label = "?";
+                            switch ((notification_type)it->type) {
+                                case notification_type::message: type_label = translationHistoryChat[current_language]; break;
+                                case notification_type::invite: type_label = translationHistoryInvite[current_language]; break;
+                                case notification_type::achievement: type_label = translationHistoryAchievement[current_language]; break;
+                                case notification_type::achievement_progress: type_label = translationHistoryProgress[current_language]; break;
+                                case notification_type::auto_accept_invite: type_label = translationHistoryAutoInvite[current_language]; break;
+                                case notification_type::screenshot: type_label = translationHistoryScreenshot[current_language]; break;
+                            }
+                            std::string display_msg = it->message;
+                            if (it->type == static_cast<uint8>(notification_type::achievement) ||
+                                it->type == static_cast<uint8>(notification_type::achievement_progress)) {
+                                size_t pos = display_msg.find('\n');
+                                if (pos != std::string::npos) {
+                                    display_msg.replace(pos, 1, " — ");
+                                }
+                            }
+                            std::string line = (std::ostringstream{}
+                                << "[" << std::setw(2) << std::setfill('0') << local_tm_buf.tm_hour << ":"
+                                << std::setw(2) << std::setfill('0') << local_tm_buf.tm_min << ":"
+                                << std::setw(2) << std::setfill('0') << local_tm_buf.tm_sec << "] "
+                                << type_label << "  "
+                                << display_msg).str();
+                            notification_history_cache.push_back(std::move(line));
+                        }
+                        notification_history_cache_dirty = false;
+                    }
+                    for (const auto &line : notification_history_cache) {
+                        ImGui::TextWrapped("%s", line.c_str());
+                        ImGui::Separator();
+                    }
+                    ImGui::EndChild();
+                }
+            }
+            ImGui::End();
+        }
+
+        if (show_settings) {
+            ImGui::SetNextWindowBgAlpha(1.0f);
+            if (ImGui::Begin(translationGlobalSettingsWindow[current_language], &show_settings)) {
+                ImGui::Text("%s", translationGlobalSettingsWindowDescription[current_language]);
+                ImGui::Separator();
+                ImGui::Text("%s", translationUsername[current_language]);
+                ImGui::SameLine();
+                ImGui::InputText("##username", username_text, sizeof(username_text), 0);
+                ImGui::Separator();
+                ImGui::Text("%s", translationLanguage[current_language]);
+                ImGui::ListBox("##language", &current_language, valid_languages,
+                    (int)(sizeof(valid_languages) / sizeof(valid_languages[0])), 7);
+                ImGui::Text(translationSelectedLanguage[current_language], valid_languages[current_language]);
+                ImGui::Separator();
+                ImGui::Text("%s", translationRestartTheGameToApply[current_language]);
+                if (ImGui::Button(translationSave[current_language])) {
+                    save_settings = true;
+                    show_settings = false;
+                }
+            }
+            ImGui::End();
+        }
+
+        if (show_url.size()) {
+            std::string url = show_url;
+            bool show = true;
+            ImGui::SetNextWindowBgAlpha(1.0f);
+            if (ImGui::Begin(URL_WINDOW_NAME, &show)) {
+                ImGui::Text("%s", translationSteamOverlayURL[current_language]);
+                ImGui::Spacing();
+                ImGui::PushItemWidth(ImGui::CalcTextSize(url.c_str()).x + 20);
+                ImGui::InputText("##url_copy", (char *)url.data(), url.size(), ImGuiInputTextFlags_ReadOnly);
+                ImGui::PopItemWidth();
+                ImGui::Spacing();
+                if (ImGui::Button(translationClose[current_language]) || !show)
+                    show_url = "";
+            }
+            ImGui::End();
+        }
+
+        bool show_warning = warn_local_save || warn_bad_appid;
+        if (show_warning) {
+            ImGui::SetNextWindowSizeConstraints(ImVec2(ImGui::GetFontSize() * 32, ImGui::GetFontSize() * 32), ImVec2(8192, 8192));
+            ImGui::SetNextWindowFocus();
+            ImGui::SetNextWindowBgAlpha(1.0f);
+            if (ImGui::Begin(translationWarning[current_language], &show_warning)) {
+                if (warn_bad_appid) {
+                    ImGui::TextColored(ImVec4(255, 0, 0, 255), "%s %s %s",
+                        translationWarning[current_language], translationWarning[current_language], translationWarning[current_language]);
+                    ImGui::TextWrapped("%s", translationWarningDescription_badAppid[current_language]);
+                    ImGui::TextColored(ImVec4(255, 0, 0, 255), "%s %s %s",
+                        translationWarning[current_language], translationWarning[current_language], translationWarning[current_language]);
+                }
+                if (warn_local_save) {
+                    ImGui::TextColored(ImVec4(255, 0, 0, 255), "%s %s %s",
+                        translationWarning[current_language], translationWarning[current_language], translationWarning[current_language]);
+                    ImGui::TextWrapped("%s", translationWarningDescription_localSave[current_language]);
+                    ImGui::TextColored(ImVec4(255, 0, 0, 255), "%s %s %s",
+                        translationWarning[current_language], translationWarning[current_language], translationWarning[current_language]);
+                }
+            }
+            ImGui::End();
+            if (!show_warning) {
+                warn_local_save = false;
+                warn_bad_appid = false;
             }
         }
 
+        if (style_color_stack) ImGui::PopStyleColor((int)style_color_stack);
     }
 
-    ImGui::End();
-
-    if (style_color_stack) ImGui::PopStyleColor(style_color_stack);
+    ImGui::PopStyleColor(19);
+    ImGui::PopStyleVar(2);
     ImGui::PopFont();
-
-    if (!show) {
-        ShowOverlay(false);
-    }
-
 }
+
 
 void Steam_Overlay::load_next_ach_icon()
 {
